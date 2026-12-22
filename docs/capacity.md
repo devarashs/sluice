@@ -19,8 +19,9 @@ This is the method and the tools. Tuning the host first is in
   pooled buffer per active copy direction (`bufferSize`, 16KiB by default), so
   per-connection memory is higher.
 - **File descriptors per connection.** Two for an idle forwarded connection
-  on Linux and up to six while it moves data, two through a TLS mode, one at each end of a reverse tunnel. This ceiling
-  can be reached before memory; the table is in [tuning.md](tuning.md).
+  on Linux and up to six while it moves data, two through a TLS mode, one at
+  each end of a reverse tunnel. This ceiling can be reached before memory; the
+  table is in [tuning.md](tuning.md).
 - **Throughput per connection.** For connections moving data, the limit is CPU
   and copy efficiency. The `splice` path copies in the kernel; the buffered
   path copies through the pooled buffer.

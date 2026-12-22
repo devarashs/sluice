@@ -24,7 +24,7 @@ func TestMeasureCountsStacksAndDescriptors(t *testing.T) {
 	}
 	// Leave a little room for anything the process opened for itself.
 	perConn := got.perConnection(got.descriptors)
-	if perConn < process.DescriptorsPerIdleForward || perConn > process.DescriptorsPerForward+0.5 {
+	if perConn < process.DescriptorsPerIdleForward || perConn > process.DescriptorsPerIdleForward+0.5 {
 		t.Errorf("descriptors per connection = %.2f, want %d", perConn, process.DescriptorsPerIdleForward)
 	}
 }
