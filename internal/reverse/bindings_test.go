@@ -255,6 +255,22 @@ func TestReconnectRecoversTheAddressOfADeadSession(t *testing.T) {
 	}
 }
 
+// bindOne claims and opens a single address the way a hello naming it would.
+func bindOne(t *testing.T, s *Server, addr string, self *tenant) (*listen.Listener, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	bindings := []Binding{{PublicAddr: addr}}
+	wants := resolveAll(ctx, bindings)
+	if err := s.claimAll(ctx, wants, self); err != nil {
+		t.Fatal(err)
+	}
+	if wants[0].err != nil {
+		return nil, wants[0].err
+	}
+	return s.open(wants[0], self)
+}
+
 func TestAddressIsFreedWhenItsBindFails(t *testing.T) {
 	dir := t.TempDir()
 	server, err := NewServer(serverConfig(t, dir, "t"), newDeps(nil))
@@ -267,11 +283,11 @@ func TestAddressIsFreedWhenItsBindFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := occupied.Addr().String()
-	if _, err := server.bind(context.Background(), addr, newTenant("a", nil)); err == nil {
+	if _, err := bindOne(t, server, addr, newTenant("a", nil)); err == nil {
 		t.Fatal("bound an address another program holds")
 	}
 	occupied.Close()
-	l, err := server.bind(context.Background(), addr, newTenant("b", nil))
+	l, err := bindOne(t, server, addr, newTenant("b", nil))
 	if err != nil {
 		t.Fatalf("address stayed claimed after its bind failed: %v", err)
 	}

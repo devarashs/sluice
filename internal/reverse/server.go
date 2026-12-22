@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -52,12 +53,14 @@ type ServerConfig struct {
 	MaxClients int `json:"maxClients"`
 	// MaxPendingClients caps tunnel connections that have not authenticated
 	// yet. When it is reached, the oldest connection of the busiest source is
-	// closed to admit a new one. Default 256.
+	// closed to admit a new one. Default 256, or maxClients if that is more,
+	// so that every client can reconnect at once.
 	MaxPendingClients int `json:"maxPendingClients"`
 	// TunnelPerClient rate-limits new connections to the tunnel address per
 	// client address, separately from limits.perClient, which covers users of
-	// the public ports. It is always on: zero fields take their defaults, 10
-	// connections per second with a burst of maxClients.
+	// the public ports. It is always on. The defaults suit every client being
+	// behind one address: a burst of maxClients, and a rate that lets all of
+	// them through again every ten seconds, at least 10 per second.
 	TunnelPerClient limits.PerClientConfig `json:"tunnelPerClient"`
 	// StreamWindow is how much one tunnelled connection may have in flight
 	// towards this end, and so how much memory it can take here while its
@@ -119,14 +122,14 @@ func (c *ServerConfig) Validate() error {
 		return config.Invalid("maxPendingClients", "must not be negative, got %d", c.MaxPendingClients)
 	}
 	if c.MaxPendingClients == 0 {
-		c.MaxPendingClients = DefaultMaxPendingClients
+		c.MaxPendingClients = max(DefaultMaxPendingClients, c.MaxClients)
 	}
 	if c.TunnelPerClient.ConnectionsPerSecond == 0 {
-		c.TunnelPerClient.ConnectionsPerSecond = DefaultTunnelRate
-		if c.TunnelPerClient.Burst == 0 {
-			// Every client may sit behind one NAT and reconnect at once.
-			c.TunnelPerClient.Burst = max(DefaultTunnelRate, c.MaxClients)
-		}
+		c.TunnelPerClient.ConnectionsPerSecond = max(DefaultTunnelRate, float64(c.MaxClients)/10)
+	}
+	if rate := c.TunnelPerClient.ConnectionsPerSecond; c.TunnelPerClient.Burst == 0 && rate > 0 && rate < math.MaxInt32 {
+		// Every client may sit behind one NAT and reconnect at once.
+		c.TunnelPerClient.Burst = max(int(math.Ceil(rate)), c.MaxClients)
 	}
 	return c.TunnelPerClient.Validate("tunnelPerClient")
 }
@@ -304,6 +307,11 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingC
 	tracked := &trackedConn{Conn: raw}
 	conn := tls.Server(tracked, s.tlsConfig)
 
+	// Until the session runs there is nothing to drain, so shutdown just cuts
+	// the connection.
+	keep := context.AfterFunc(ctx, func() { raw.Close() })
+	defer keep()
+
 	// One deadline covers the TLS handshake and the client hello together, so
 	// a peer that connects and stalls is cut off.
 	_ = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
@@ -320,12 +328,22 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingC
 		conn.Close()
 		return
 	}
+
+	// Claiming addresses can take a while. The client may give up meanwhile and
+	// try again, and must not then find this attempt in its way.
+	_ = raw.SetDeadline(time.Time{})
+	claimCtx, cancel := context.WithTimeout(ctx, s.claimBudget())
+	defer cancel()
+	stopWatching := sync.OnceFunc(tracked.watchPeer(cancel))
+	defer stopWatching()
+
 	// Authenticated: move from the pending set to a session slot. A connection
 	// displaced before it got there is already closed.
 	self := newTenant(clientAddr, tracked)
-	if !s.acquireSlot(ctx, hello.Bindings, self) {
+	wants := resolveAll(claimCtx, hello.Bindings)
+	if !s.acquireSlot(claimCtx, wants, self) {
 		s.refused.Log(s.deps.Logger, slog.LevelWarn, "client rejected: at maxClients", "maxClients", s.cfg.MaxClients, "client", clientAddr)
-		_ = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
+		_ = raw.SetWriteDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
 		_ = WriteServerHello(conn, ServerHello{Status: StatusError})
 		conn.Close()
 		return
@@ -336,8 +354,16 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingC
 		return
 	}
 
-	listeners, results := s.bindAll(ctx, hello.Bindings, self)
+	listeners, results, err := s.bindAll(claimCtx, hello.Bindings, wants, self)
 	defer s.unbind(listeners, self)
+	stopWatching()
+	if err != nil {
+		// Refusing only some addresses would leave the client running without
+		// them, so let it start over instead.
+		s.deps.Logger.Info("client left, or its addresses stayed contested, before they could be bound", "client", clientAddr, "error", err)
+		raw.Close()
+		return
+	}
 	// The reply gets a deadline of its own, since binding may have used up the
 	// first, so a peer that stops reading cannot hold the session slot.
 	_ = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
@@ -360,7 +386,8 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingC
 		conn.Close()
 		return
 	}
-	self.setSession(session)
+	self.establish(session)
+	keep()
 	s.clients.Add(1)
 	s.deps.Logger.Info("client connected", "client", clientAddr, "bound", bound, "requested", len(hello.Bindings))
 
@@ -372,27 +399,21 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingC
 	s.deps.Logger.Info("client disconnected", "client", clientAddr)
 }
 
+// claimBudget bounds how long one hello may wait for the sessions in its way:
+// long enough for one to finish its handshake and then fail its liveness check,
+// with room to spare.
+func (s *Server) claimBudget() time.Duration {
+	return s.cfg.HandshakeTimeout.Duration() + 4*s.livenessTimeout
+}
+
 // acquireSlot takes a session slot. When none is free, the slot may be held by
 // this very client's previous session, which lost its network without a FIN, so
 // sessions that hold the wanted addresses and no longer answer are closed first.
-func (s *Server) acquireSlot(ctx context.Context, bindings []Binding, self *tenant) bool {
+func (s *Server) acquireSlot(ctx context.Context, wants []*want, self *tenant) bool {
 	if s.clientCap.TryAcquire() {
 		return true
 	}
-	ctx, cancel := context.WithTimeout(ctx, bindBudgetProbes*s.livenessTimeout)
-	defer cancel()
-	evicted := false
-	for _, b := range bindings {
-		resolved, err := net.ResolveTCPAddr("tcp", b.PublicAddr)
-		if err != nil {
-			continue // bindAll reports it, if it comes to that
-		}
-		addr := canonicalAddr(resolved)
-		if holder := s.bindings.holder(addr, self); holder != nil && s.evictIfDead(ctx, holder, self, addr) == nil {
-			evicted = true
-		}
-	}
-	return evicted && s.clientCap.Acquire(ctx) == nil
+	return s.displaceDead(ctx, wants, self) && s.clientCap.Acquire(ctx) == nil
 }
 
 // boundListener pairs a bound public listener with the id the client gave the
@@ -403,23 +424,30 @@ type boundListener struct {
 }
 
 // bindAll tries to open every requested public address and returns the
-// listeners that succeeded alongside a result for every request in order.
-func (s *Server) bindAll(ctx context.Context, bindings []Binding, self *tenant) ([]boundListener, []BindResult) {
-	ctx, cancel := context.WithTimeout(ctx, bindBudgetProbes*s.livenessTimeout)
-	defer cancel()
-	results := make([]BindResult, len(bindings))
+// listeners that succeeded alongside a result for every request in order. An
+// error means ctx ended before the addresses could be claimed; some listeners
+// may still be returned with it, for the caller to close.
+func (s *Server) bindAll(ctx context.Context, bindings []Binding, wants []*want, self *tenant) ([]boundListener, []BindResult, error) {
+	if err := s.claimAll(ctx, wants, self); err != nil {
+		return nil, nil, err
+	}
+	results := make([]BindResult, len(wants))
 	var bound []boundListener
-	for i, b := range bindings {
-		l, err := s.bind(ctx, b.PublicAddr, self)
+	for i, w := range wants {
+		var l *listen.Listener
+		err := w.err
+		if err == nil {
+			l, err = s.open(w, self)
+		}
 		if err != nil {
 			results[i] = BindResult{OK: false, Message: bindFailureMessage(err)}
-			s.deps.Logger.Warn("could not bind requested address", "client", self.client, "address", b.PublicAddr, "error", err)
+			s.deps.Logger.Warn("could not bind requested address", "client", self.client, "address", bindings[i].PublicAddr, "error", err)
 			continue
 		}
 		results[i] = BindResult{OK: true}
 		bound = append(bound, boundListener{id: uint16(i), listener: l})
 	}
-	return bound, results
+	return bound, results, ctx.Err()
 }
 
 // runSession serves every bound public listener, opening a stream to the

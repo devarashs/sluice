@@ -296,7 +296,7 @@ func TestClientThatStopsReadingLosesItsSlot(t *testing.T) {
 
 func TestTunnelLimitDefaultsAndValidation(t *testing.T) {
 	cfg := serverConfig(t, t.TempDir(), "t")
-	if cfg.MaxPendingClients != DefaultMaxPendingClients || cfg.TunnelPerClient.ConnectionsPerSecond != DefaultTunnelRate ||
+	if cfg.MaxPendingClients != DefaultMaxPendingClients || cfg.TunnelPerClient.ConnectionsPerSecond < DefaultTunnelRate ||
 		cfg.TunnelPerClient.Burst != DefaultMaxClients || cfg.TunnelPerClient.MaxTrackedClients == 0 {
 		t.Errorf("defaults not applied: %+v", cfg)
 	}
