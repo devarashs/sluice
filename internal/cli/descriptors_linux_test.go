@@ -1,0 +1,243 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/devarashs/sluice/internal/process"
+)
+
+// runAsSluice makes the test binary behave as the sluice command, so a test
+// can start real processes and look at their descriptors from outside.
+const runAsSluice = "SLUICE_TEST_RUN_AS_COMMAND"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(runAsSluice) != "" {
+		os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr))
+	}
+	os.Exit(m.Run())
+}
+
+// TestDescriptorsPerConnection holds idle connections through every mode and
+// counts what each process has open. The expected figures are the ones in
+// docs/tuning.md; change both together.
+func TestDescriptorsPerConnection(t *testing.T) {
+	const connections = 40
+	dir := t.TempDir()
+	target := startEcho(t)
+
+	forwardAddr := freeAddr(t)
+	forward := startSluice(t, dir, "forward", []string{"forward"}, map[string]any{
+		"listenAddr": forwardAddr, "targetAddr": target,
+	})
+
+	receiverAddr, entryAddr := freeAddr(t), freeAddr(t)
+	receiver := startSluice(t, dir, "receiver", []string{"tls", "receiver"}, map[string]any{
+		"listenAddr": receiverAddr, "targetAddr": target, "certFile": "receiver.crt", "keyFile": "receiver.key",
+	})
+	entry := startSluice(t, dir, "entry", []string{"tls", "entry"}, map[string]any{
+		"listenAddr": entryAddr, "receiverAddr": receiverAddr, "pinnedCertFile": "receiver.crt",
+	})
+
+	tunnelAddr, publicAddr := freeAddr(t), freeAddr(t)
+	server := startSluice(t, dir, "server", []string{"reverse", "server"}, map[string]any{
+		"tunnelListenAddr": tunnelAddr, "token": "descriptor-test-token",
+		"certFile": "server.crt", "keyFile": "server.key",
+	})
+	client := startSluice(t, dir, "client", []string{"reverse", "client"}, map[string]any{
+		"serverAddr": tunnelAddr, "token": "descriptor-test-token", "pinnedCertFile": "server.crt",
+		"bindings": []map[string]string{{"publicAddr": publicAddr, "targetAddr": target}},
+	})
+
+	type cost struct {
+		name    string
+		process *sluiceProcess
+		sockets int
+		pipes   int
+	}
+	cases := []struct {
+		name  string
+		addr  string
+		costs []cost
+	}{
+		{"forward", forwardAddr, []cost{{"forward", forward, 2, process.DescriptorsPerForward - 2}}},
+		{"tls", entryAddr, []cost{{"tls entry", entry, 2, 0}, {"tls receiver", receiver, 2, 0}}},
+		{"reverse", publicAddr, []cost{{"reverse server", server, 1, 0}, {"reverse client", client, 1, 0}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			before := make([]descriptors, len(c.costs))
+			for i, cost := range c.costs {
+				before[i] = cost.process.descriptors(t)
+			}
+			for range connections {
+				openIdle(t, c.addr)
+			}
+			for i, cost := range c.costs {
+				want := descriptors{
+					sockets: before[i].sockets + connections*cost.sockets,
+					pipes:   before[i].pipes + connections*cost.pipes,
+				}
+				var got descriptors
+				if !eventually(func() bool { got = cost.process.descriptors(t); return got == want }) {
+					t.Errorf("%s with %d idle connections: %+v, started from %+v, want %+v", cost.name, connections, got, before[i], want)
+				}
+			}
+		})
+	}
+}
+
+// descriptors counts the open descriptors of a process that connections cost.
+type descriptors struct {
+	sockets, pipes int
+}
+
+type sluiceProcess struct {
+	pid int
+}
+
+func (p *sluiceProcess) descriptors(t *testing.T) descriptors {
+	t.Helper()
+	dir := fmt.Sprintf("/proc/%d/fd", p.pid)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count descriptors
+	for _, entry := range entries {
+		link, err := os.Readlink(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue // closed since the directory was read
+		}
+		switch {
+		case strings.HasPrefix(link, "socket:"):
+			count.sockets++
+		case strings.HasPrefix(link, "pipe:"):
+			count.pipes++
+		}
+	}
+	return count
+}
+
+// startSluice runs one mode as its own process in dir and waits until it
+// reports ready.
+func startSluice(t *testing.T, dir, name string, command []string, cfg map[string]any) *sluiceProcess {
+	t.Helper()
+	admin := freeAddr(t)
+	cfg["admin"] = map[string]string{"listenAddr": admin}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name+".json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.Create(filepath.Join(dir, name+".log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(os.Args[0], append(command, "-config", name+".json")...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), runAsSluice+"=1")
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		log.Close()
+		if t.Failed() {
+			output, _ := os.ReadFile(log.Name())
+			t.Logf("%s log:\n%s", name, output)
+		}
+	})
+
+	// One request per connection, so probing leaves no idle socket behind in
+	// the process being counted.
+	probe := http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	ready := eventually(func() bool {
+		response, err := probe.Get("http://" + admin + "/readyz")
+		if err != nil {
+			return false
+		}
+		response.Body.Close()
+		return response.StatusCode == http.StatusOK
+	})
+	if !ready {
+		t.Fatalf("%s did not become ready", name)
+	}
+	return &sluiceProcess{pid: cmd.Process.Pid}
+}
+
+// openIdle opens a connection, proves it reaches the target and back, and
+// leaves it idle until the test ends.
+func openIdle(t *testing.T, addr string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// startEcho runs a target that sends back whatever it receives.
+func startEcho(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}()
+		}
+	}()
+	return listener.Addr().String()
+}
+
+// freeAddr returns a loopback address nothing listens on right now.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	return listener.Addr().String()
+}
+
+// eventually polls condition for up to ten seconds.
+func eventually(condition func() bool) bool {
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if condition() {
+			return true
+		}
+	}
+	return false
+}

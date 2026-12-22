@@ -51,7 +51,7 @@ no user-space copy.
 {
   "listenAddr": "0.0.0.0:8080",
   "targetAddr": "10.0.0.5:80",
-  "limits": { "maxConnections": 200000, "perClient": { "connectionsPerSecond": 50 } },
+  "limits": { "maxConnections": 150000, "perClient": { "connectionsPerSecond": 50 } },
   "admin": { "listenAddr": "127.0.0.1:9800" }
 }
 ```
@@ -184,8 +184,8 @@ connection counts — file-descriptor limits and the kernel settings that matter
 
 **Capacity.** How many connections a host can hold depends on the host, so
 sluice ships the harness to measure it rather than a headline number:
-`make bench` for throughput and setup rate, `make capacity` for heap per
-connection. The method and how to size from it are in
+`make bench` for throughput and setup rate, `make capacity` for memory
+and descriptors per connection. The method and how to size from it are in
 [`docs/capacity.md`](docs/capacity.md).
 
 ## Status

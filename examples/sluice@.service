@@ -41,9 +41,11 @@ PrivateTmp=yes
 # the directory holding configs and certs must be writable.
 ReadWritePaths=/etc/sluice
 
-# The number that caps how many connections one instance can hold: each
-# relayed connection costs two descriptors. Keep it at or above twice the
-# config's limits.maxConnections.
+# The number that caps how many connections one instance can hold. On Linux a
+# connection costs six descriptors in forward, two in the tls modes, and one
+# at each end of a reverse tunnel, so this allows about 170000 forwarded
+# connections. Keep it above that cost times the config's
+# limits.maxConnections; docs/tuning.md says how to go higher.
 LimitNOFILE=1048576
 
 Restart=on-failure

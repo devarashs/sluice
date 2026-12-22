@@ -1,12 +1,14 @@
 package process
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"log/slog"
 	"math"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"testing"
 
 	"github.com/devarashs/sluice/internal/config"
@@ -101,5 +103,27 @@ func TestDescribeMemoryLimit(t *testing.T) {
 	}
 	if got := describeMemoryLimit(int64(2 * config.GiB)); got != "2GiB" {
 		t.Errorf("2GiB = %q", got)
+	}
+}
+
+func TestLogFileLimit(t *testing.T) {
+	cases := []struct {
+		name  string
+		limit FileLimit
+		want  []string
+	}{
+		{"low", FileLimit{Supported: true, Soft: 6000, Hard: 6000}, []string{"level=WARN", "maxForwardConnections=1000"}},
+		{"enough", FileLimit{Supported: true, Soft: 1048576, Hard: 1048576}, []string{"level=INFO", "maxForwardConnections=174762"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var out bytes.Buffer
+			logFileLimit(c.limit, slog.New(slog.NewTextHandler(&out, nil)))
+			for _, want := range c.want {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("log %q does not contain %q", out.String(), want)
+				}
+			}
+		})
 	}
 }
