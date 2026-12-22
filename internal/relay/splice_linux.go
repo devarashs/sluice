@@ -33,6 +33,9 @@ type splicer struct {
 	// after a wait means end of stream, an error, or something only a plain
 	// read can sort out.
 	arrived int
+	// woken is set once poll has made the runtime wait for src, so the next
+	// call goes straight to measuring what arrived.
+	woken bool
 	// ready is s.poll, bound once to spare an allocation per chunk.
 	ready func(fd uintptr) bool
 }
@@ -52,6 +55,7 @@ func newSplicer(dst, src net.Conn) (*splicer, error) {
 // next waits until src has something, moves up to spliceChunk bytes of it to
 // dst, and returns how many. It returns io.EOF once src has ended.
 func (s *splicer) next() (int64, error) {
+	s.woken = false
 	if err := s.raw.Read(s.ready); err != nil {
 		return 0, err
 	}
@@ -78,16 +82,30 @@ func (s *splicer) next() (int64, error) {
 // queue in arrived. Returning false makes the runtime's poller wait for src.
 // It never consumes data or a pending error, so whoever reads next sees both.
 func (s *splicer) poll(fd uintptr) bool {
+	// The previous chunk usually emptied the queue, so expect nothing: finding
+	// that out with a single system call keeps small messages cheap.
+	if !s.woken && !readable(fd) {
+		s.woken = true
+		return false
+	}
 	if s.arrived = queued(fd); s.arrived > 0 {
 		return true
 	}
-	fds := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	if n, err := unix.Poll(fds[:], 0); n == 0 && err == nil {
+	if !readable(fd) {
 		return false
 	}
 	// Either src has ended or data arrived between the two calls.
 	s.arrived = queued(fd)
 	return true
+}
+
+// readable reports whether a read would return at once, with data, the end of
+// the stream, or an error. A failed poll counts as readable, so that the read
+// reports the reason.
+func readable(fd uintptr) bool {
+	fds := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds[:], 0)
+	return n != 0 || err != nil
 }
 
 // queued returns how many bytes can be read from a TCP socket right now. On
