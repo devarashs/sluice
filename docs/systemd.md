@@ -59,7 +59,8 @@ sudo systemctl start sluice@edge
 If the instance has already run, give new files to its user yourself:
 
 ```bash
-sudo chown --reference=/var/lib/sluice/edge/. /var/lib/sluice/edge/reverse-server.*
+sudo chown --reference=/var/lib/sluice/edge/. \
+  /var/lib/sluice/edge/reverse-server.crt /var/lib/sluice/edge/reverse-server.key
 ```
 
 ## Moving from the v0.1.0 unit
@@ -108,3 +109,64 @@ until it has the new certificate.
 
 If you had made `/etc/sluice` writable for the old unit, return it to root:
 `sudo chown root:root /etc/sluice && sudo chmod 755 /etc/sluice`.
+
+## Rolling back to the v0.1.0 unit
+
+The new unit also runs the v0.1.0 binary, so to go back to an older sluice,
+replace only `/usr/local/bin/sluice` and leave the rest alone.
+
+To go back to the old unit file, undo the migration first. That unit runs
+sluice as a user that cannot read a root-only config, and in `/`, where plain
+certificate names point at nothing, so a migrated instance would restart in a
+loop. `forward`, `tls entry`, and `reverse client` instances need steps 1, 3
+(only the `chmod`), and 5.
+
+1. Stop the instance: `sudo systemctl stop sluice@edge`.
+2. Move the pair back and make it readable:
+
+   ```bash
+   sudo mv /var/lib/sluice/edge/reverse-server.crt /var/lib/sluice/edge/reverse-server.key /etc/sluice/
+   sudo chown root:root /etc/sluice/reverse-server.crt /etc/sluice/reverse-server.key
+   sudo chmod 644 /etc/sluice/reverse-server.crt /etc/sluice/reverse-server.key
+   ```
+
+3. In `/etc/sluice/edge.json`, change `certFile` and `keyFile` back to
+   `/etc/sluice/reverse-server.crt` and `/etc/sluice/reverse-server.key`, then
+   run `sudo chmod 644 /etc/sluice/edge.json`.
+
+   Every local user can now read the key and any token in the config. The old
+   unit needs that; it is a reason to stay on the new one.
+4. Check that both files are in `/etc/sluice`, then remove the empty state
+   directory, so that a later migration starts fresh:
+
+   ```bash
+   sudo ls -l /etc/sluice/reverse-server.crt /etc/sluice/reverse-server.key
+   sudo systemctl clean --what=state sluice@edge
+   ```
+
+   **`systemctl clean --what=state` permanently deletes everything in
+   `/var/lib/sluice/edge`.** If the key is still there it is gone, and every
+   peer that pinned its certificate has to be given a new one.
+5. Install the old unit and start:
+
+   ```bash
+   sudo install -m644 sluice@.service.v0.1.0 /etc/systemd/system/sluice@.service
+   sudo systemctl daemon-reload
+   sudo systemctl start sluice@edge
+   ```
+
+## Removing an instance
+
+```bash
+sudo systemctl disable --now sluice@edge
+sudo rm /etc/sluice/edge.json /etc/sluice/edge.cmd
+```
+
+This leaves the certificate and key in `/var/lib/sluice/edge`. Delete them only
+if the instance is never coming back, or after copying them somewhere safe:
+**this cannot be undone, and peers that pinned the certificate will refuse a
+new one.**
+
+```bash
+sudo systemctl clean --what=state sluice@edge
+```
