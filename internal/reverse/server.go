@@ -59,6 +59,11 @@ type ServerConfig struct {
 	// the public ports. It is always on: zero fields take their defaults, 10
 	// connections per second with a burst of maxClients.
 	TunnelPerClient limits.PerClientConfig `json:"tunnelPerClient"`
+	// StreamWindow is how much one tunnelled connection may have in flight
+	// towards this end, and so how much memory it can take here while its
+	// local reader is slow. Default 1MiB, from 256KiB to 64MiB. The two ends
+	// may differ.
+	StreamWindow config.ByteSize `json:"streamWindow"`
 }
 
 // Defaults applied by Validate.
@@ -106,6 +111,9 @@ func (c *ServerConfig) Validate() error {
 	}
 	if c.MaxClients == 0 {
 		c.MaxClients = DefaultMaxClients
+	}
+	if err := validateStreamWindow(&c.StreamWindow); err != nil {
+		return err
 	}
 	if c.MaxPendingClients < 0 {
 		return config.Invalid("maxPendingClients", "must not be negative, got %d", c.MaxPendingClients)
@@ -177,6 +185,16 @@ func NewServer(cfg *ServerConfig, deps app.Deps) (*Server, error) {
 		return nil, fmt.Errorf("reverse server: %w", err)
 	}
 
+	// One set of limits for every binding of every client.
+	guards, err := cfg.Guards()
+	if err != nil {
+		return nil, fmt.Errorf("reverse server: %w", err)
+	}
+	if cfg.Limits.MaxConnections == 0 {
+		deps.Logger.Warn("limits.maxConnections is not set: user connections, and the memory slow users can take, are not capped",
+			"streamWindow", cfg.StreamWindow.String())
+	}
+
 	// A plain TCP listener: handleClient wraps each connection in tls.Server
 	// itself so it can drive the handshake under a deadline. Using tls.Listen
 	// here would wrap it a second time.
@@ -201,7 +219,7 @@ func NewServer(cfg *ServerConfig, deps app.Deps) (*Server, error) {
 
 		livenessTimeout: livenessTimeout,
 	}
-	s.openPublic = func(addr string) (*listen.Listener, error) { return cfg.Listen(addr, deps.Logger) }
+	s.openPublic = func(addr string) (*listen.Listener, error) { return cfg.ListenGuarded(addr, guards, deps.Logger) }
 	s.metrics = metrics.NewConnections(deps.Registry, ServerMode, metrics.ConnectionSources{
 		Accepted:       s.totalAccepted,
 		Active:         s.totalActive,
@@ -336,7 +354,7 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingC
 		return
 	}
 
-	session, err := yamux.Server(conn, sessionConfig(logWriter{s.deps.Logger}))
+	session, err := yamux.Server(conn, sessionConfig(logWriter{s.deps.Logger}, s.cfg.StreamWindow))
 	if err != nil {
 		s.deps.Logger.Warn("failed to start session", "client", clientAddr, "error", err)
 		conn.Close()

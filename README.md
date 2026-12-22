@@ -159,6 +159,22 @@ client reconnects after its network dropped, the server checks whether the old
 session still answers and, if it stays silent for five seconds, closes it and
 hands the address over.
 
+`limits.maxConnections` on the server is one cap for all user connections, over
+every binding of every client together, and `limits.perClient` counts a user's
+new connections across all public ports. (Up to v0.1.0 each binding had its own
+cap and its own rate, so a value chosen per port may need raising.) At the cap,
+further users wait in the kernel's accept queue. Both are off unless set, and
+the server warns at startup when there is no cap. On the client,
+`limits.maxConnections` caps the tunnelled connections it handles, closing any
+beyond it; v0.1.0 ignored it. `limits.perClient` has no effect there and logs
+a warning.
+
+`streamWindow` (default `"1MiB"`, from `"256KiB"` to `"64MiB"`), on either end,
+is how much one tunnelled connection may have in flight towards that end. A
+connection's throughput cannot exceed the window divided by the round-trip
+time, and a slow reader can make that end hold up to a full window in memory,
+so budget for `maxConnections` times `streamWindow` in the worst case.
+
 Two optional server settings bound what the tunnel port spends on peers that
 have not presented the token yet; `maxClients` counts only clients that have.
 
