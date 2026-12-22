@@ -152,6 +152,13 @@ A user reaching `203.0.113.20:8080` is served by the client's local
 ends. The client reconnects on its own with backoff if the server restarts.
 Many independent clients can share one server, each with its own public ports.
 
+A public address belongs to one client session at a time. A client asking for
+an address that another connected client holds is refused that binding, and a
+wildcard such as `0.0.0.0:8080` counts as every address on its port. When a
+client reconnects after its network dropped, the server checks whether the old
+session still answers and, if it stays silent for five seconds, closes it and
+hands the address over.
+
 ## Operating sluice
 
 **Admin endpoints.** Every mode serves, on `admin.listenAddr` (default

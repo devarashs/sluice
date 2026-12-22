@@ -108,6 +108,13 @@ type Server struct {
 	metrics   *metrics.Connections
 	badClient *logging.Throttle
 
+	// bindings makes every public address the property of one session.
+	// openPublic binds one, and livenessTimeout is how long the holder of a
+	// contested address has to answer; both are fields so tests can set them.
+	bindings        *registry
+	openPublic      func(addr string) (*listen.Listener, error)
+	livenessTimeout time.Duration
+
 	clients atomic.Int64 // connected client sessions
 
 	// live is the set of public listeners across all clients, summed on a
@@ -150,7 +157,11 @@ func NewServer(cfg *ServerConfig, deps app.Deps) (*Server, error) {
 		clientCap: limits.NewConcurrency(cfg.MaxClients),
 		badClient: logging.NewThrottle(time.Second),
 		live:      make(map[*listen.Listener]struct{}),
+		bindings:  newRegistry(),
+
+		livenessTimeout: livenessTimeout,
 	}
+	s.openPublic = func(addr string) (*listen.Listener, error) { return cfg.Listen(addr, deps.Logger) }
 	s.metrics = metrics.NewConnections(deps.Registry, ServerMode, metrics.ConnectionSources{
 		Accepted:       s.totalAccepted,
 		Active:         s.totalActive,
@@ -207,7 +218,8 @@ func (s *Server) Serve(ctx context.Context) error {
 // yamux until the session ends.
 func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 	clientAddr := raw.RemoteAddr().String()
-	conn := tls.Server(raw, s.tlsConfig)
+	tracked := &trackedConn{Conn: raw}
+	conn := tls.Server(tracked, s.tlsConfig)
 
 	// One deadline covers the TLS handshake and the client hello together, so
 	// a peer that connects and stalls cannot hold the slot.
@@ -227,10 +239,11 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 	}
 	_ = raw.SetDeadline(time.Time{})
 
-	listeners, results := s.bindAll(hello.Bindings, clientAddr)
+	self := newTenant(clientAddr, tracked)
+	listeners, results := s.bindAll(ctx, hello.Bindings, self)
+	defer s.unbind(listeners, self)
 	if err := WriteServerHello(conn, ServerHello{Status: StatusAccepted, Results: results}); err != nil {
 		s.deps.Logger.Warn("failed to send server hello", "client", clientAddr, "error", err)
-		s.closeListeners(listeners)
 		conn.Close()
 		return
 	}
@@ -244,17 +257,16 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 	session, err := yamux.Server(conn, sessionConfig(logWriter{s.deps.Logger}))
 	if err != nil {
 		s.deps.Logger.Warn("failed to start session", "client", clientAddr, "error", err)
-		s.closeListeners(listeners)
 		conn.Close()
 		return
 	}
+	self.setSession(session)
 	s.clients.Add(1)
 	s.deps.Logger.Info("client connected", "client", clientAddr, "bound", bound, "requested", len(hello.Bindings))
 
-	s.runSession(ctx, session, listeners, clientAddr)
+	s.runSession(ctx, session, listeners, self)
 
 	s.clients.Add(-1)
-	s.closeListeners(listeners)
 	session.Close()
 	conn.Close()
 	s.deps.Logger.Info("client disconnected", "client", clientAddr)
@@ -269,14 +281,16 @@ type boundListener struct {
 
 // bindAll tries to open every requested public address and returns the
 // listeners that succeeded alongside a result for every request in order.
-func (s *Server) bindAll(bindings []Binding, clientAddr string) ([]boundListener, []BindResult) {
+func (s *Server) bindAll(ctx context.Context, bindings []Binding, self *tenant) ([]boundListener, []BindResult) {
+	ctx, cancel := context.WithTimeout(ctx, bindBudgetProbes*s.livenessTimeout)
+	defer cancel()
 	results := make([]BindResult, len(bindings))
 	var bound []boundListener
 	for i, b := range bindings {
-		l, err := s.cfg.Listen(b.PublicAddr, s.deps.Logger)
+		l, err := s.bind(ctx, b.PublicAddr, self)
 		if err != nil {
 			results[i] = BindResult{OK: false, Message: bindFailureMessage(err)}
-			s.deps.Logger.Warn("could not bind requested address", "client", clientAddr, "address", b.PublicAddr, "error", err)
+			s.deps.Logger.Warn("could not bind requested address", "client", self.client, "address", b.PublicAddr, "error", err)
 			continue
 		}
 		results[i] = BindResult{OK: true}
@@ -287,17 +301,20 @@ func (s *Server) bindAll(bindings []Binding, clientAddr string) ([]boundListener
 
 // runSession serves every bound public listener, opening a stream to the
 // client for each user connection, until the session closes or ctx ends.
-func (s *Server) runSession(ctx context.Context, session *yamux.Session, listeners []boundListener, clientAddr string) {
+func (s *Server) runSession(ctx context.Context, session *yamux.Session, listeners []boundListener, self *tenant) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// End the session's serving when yamux reports the peer has gone.
+	// End the session's serving when yamux reports the peer has gone, and give
+	// its addresses back at once rather than after the drain, so the client can
+	// have them again as soon as it reconnects.
 	go func() {
 		select {
 		case <-session.CloseChan():
-			cancel()
 		case <-sessionCtx.Done():
 		}
+		cancel()
+		s.unbind(listeners, self)
 	}()
 
 	s.trackListeners(listeners, true)
@@ -308,7 +325,7 @@ func (s *Server) runSession(ctx context.Context, session *yamux.Session, listene
 		loops.Add(1)
 		go func(bl boundListener) {
 			defer loops.Done()
-			handler := s.streamHandler(session, bl.id, clientAddr)
+			handler := s.streamHandler(session, bl.id)
 			// A public listener's Serve returns when sessionCtx ends.
 			_ = bl.listener.Serve(sessionCtx, handler)
 		}(bl)
@@ -318,7 +335,7 @@ func (s *Server) runSession(ctx context.Context, session *yamux.Session, listene
 
 // streamHandler returns the per-user-connection handler for one binding: open
 // a stream, tag it with the binding id, and relay.
-func (s *Server) streamHandler(session *yamux.Session, bindingID uint16, clientAddr string) listen.Handler {
+func (s *Server) streamHandler(session *yamux.Session, bindingID uint16) listen.Handler {
 	return func(ctx context.Context, user net.Conn) {
 		stream, err := session.OpenStream()
 		if err != nil {
@@ -388,10 +405,13 @@ func (s *Server) totalActive() int {
 	return total
 }
 
-func (s *Server) closeListeners(listeners []boundListener) {
+// unbind closes a session's public listeners and only then frees its
+// addresses. It is safe to call more than once.
+func (s *Server) unbind(listeners []boundListener, self *tenant) {
 	for _, bl := range listeners {
 		bl.listener.Close()
 	}
+	s.bindings.release(self)
 }
 
 // countBound counts the successful results.
