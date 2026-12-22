@@ -35,25 +35,26 @@ func TestDescriptorsPerConnection(t *testing.T) {
 	dir := t.TempDir()
 	target := startEcho(t)
 
-	forwardAddr := freeAddr(t)
-	forward := startSluice(t, dir, "forward", []string{"forward"}, map[string]any{
+	addrs := freeAddrs(t, 10)
+	forwardAddr, receiverAddr, entryAddr, tunnelAddr, publicAddr := addrs[0], addrs[1], addrs[2], addrs[3], addrs[4]
+	admin := addrs[5:]
+
+	forward := startSluice(t, dir, admin[0], "forward", []string{"forward"}, map[string]any{
 		"listenAddr": forwardAddr, "targetAddr": target,
 	})
 
-	receiverAddr, entryAddr := freeAddr(t), freeAddr(t)
-	receiver := startSluice(t, dir, "receiver", []string{"tls", "receiver"}, map[string]any{
+	receiver := startSluice(t, dir, admin[1], "receiver", []string{"tls", "receiver"}, map[string]any{
 		"listenAddr": receiverAddr, "targetAddr": target, "certFile": "receiver.crt", "keyFile": "receiver.key",
 	})
-	entry := startSluice(t, dir, "entry", []string{"tls", "entry"}, map[string]any{
+	entry := startSluice(t, dir, admin[2], "entry", []string{"tls", "entry"}, map[string]any{
 		"listenAddr": entryAddr, "receiverAddr": receiverAddr, "pinnedCertFile": "receiver.crt",
 	})
 
-	tunnelAddr, publicAddr := freeAddr(t), freeAddr(t)
-	server := startSluice(t, dir, "server", []string{"reverse", "server"}, map[string]any{
+	server := startSluice(t, dir, admin[3], "server", []string{"reverse", "server"}, map[string]any{
 		"tunnelListenAddr": tunnelAddr, "token": "descriptor-test-token",
 		"certFile": "server.crt", "keyFile": "server.key",
 	})
-	client := startSluice(t, dir, "client", []string{"reverse", "client"}, map[string]any{
+	client := startSluice(t, dir, admin[4], "client", []string{"reverse", "client"}, map[string]any{
 		"serverAddr": tunnelAddr, "token": "descriptor-test-token", "pinnedCertFile": "server.crt",
 		"bindings": []map[string]string{{"publicAddr": publicAddr, "targetAddr": target}},
 	})
@@ -128,11 +129,11 @@ func (p *sluiceProcess) descriptors(t *testing.T) descriptors {
 	return count
 }
 
-// startSluice runs one mode as its own process in dir and waits until it
+// startSluice runs one mode as its own process in dir, with its admin endpoints on
+// admin, and waits until it
 // reports ready.
-func startSluice(t *testing.T, dir, name string, command []string, cfg map[string]any) *sluiceProcess {
+func startSluice(t *testing.T, dir, admin, name string, command []string, cfg map[string]any) *sluiceProcess {
 	t.Helper()
-	admin := freeAddr(t)
 	cfg["admin"] = map[string]string{"listenAddr": admin}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
@@ -221,15 +222,20 @@ func startEcho(t *testing.T) string {
 	return listener.Addr().String()
 }
 
-// freeAddr returns a loopback address nothing listens on right now.
-func freeAddr(t *testing.T) string {
+// freeAddrs returns n different loopback addresses nothing listens on right now.
+// It holds all of them before releasing any, so none repeats.
+func freeAddrs(t *testing.T, n int) []string {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	addrs := make([]string, n)
+	for i := range addrs {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		addrs[i] = listener.Addr().String()
 	}
-	defer listener.Close()
-	return listener.Addr().String()
+	return addrs
 }
 
 // eventually polls condition for up to ten seconds.
