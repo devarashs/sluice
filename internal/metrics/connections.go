@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"errors"
+	"net"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -102,8 +103,22 @@ func (c *Connections) HandshakeFailed() {
 	c.handshakeFailures.Inc()
 }
 
+// Relay runs a relay between a client and a target and records it: its bytes as
+// they move, so a connection that stays open for days shows its traffic, and
+// its cause when it ends.
+func (c *Connections) Relay(ctx context.Context, client, target net.Conn, opts relay.Options) relay.Result {
+	upstream := c.bytes.WithLabelValues(DirectionUpstream)
+	downstream := c.bytes.WithLabelValues(DirectionDownstream)
+	opts.CountAToB = func(n int64) { upstream.Add(float64(n)) }
+	opts.CountBToA = func(n int64) { downstream.Add(float64(n)) }
+	result := relay.Pipe(ctx, client, target, opts)
+	c.relayEnded.WithLabelValues(RelayCause(result.Err)).Inc()
+	return result
+}
+
 // RecordRelay records a finished relay whose A side was the client and B
-// side the target.
+// side the target, all at once. Do not use it for a relay run through Relay, which
+// has already been recorded.
 func (c *Connections) RecordRelay(result relay.Result) {
 	c.bytes.WithLabelValues(DirectionUpstream).Add(float64(result.BytesAToB))
 	c.bytes.WithLabelValues(DirectionDownstream).Add(float64(result.BytesBToA))

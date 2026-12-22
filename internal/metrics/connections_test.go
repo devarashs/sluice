@@ -3,7 +3,10 @@ package metrics
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/devarashs/sluice/internal/relay"
 )
@@ -85,5 +88,43 @@ func TestRelayCause(t *testing.T) {
 		if got := RelayCause(c.err); got != c.want {
 			t.Errorf("%s: cause = %q, want %q", name, got, c.want)
 		}
+	}
+}
+
+func TestRelayCountsBytesWhileOpen(t *testing.T) {
+	registry := NewRegistry()
+	conns := NewConnections(registry, "forward", ConnectionSources{
+		Accepted:       func() uint64 { return 0 },
+		Active:         func() int { return 0 },
+		RejectedByRate: func() uint64 { return 0 },
+	})
+	client, a := net.Pipe()
+	b, target := net.Pipe()
+	done := make(chan relay.Result, 1)
+	go func() { done <- conns.Relay(context.Background(), a, b, relay.Options{}) }()
+
+	upstream := func() float64 {
+		return value(t, gather(t, registry), "sluice_relay_bytes_total", `direction="upstream",mode="forward"`)
+	}
+	if _, err := client.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(target, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); upstream() != 5; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("upstream bytes = %v while the relay is open, want 5", upstream())
+		}
+	}
+
+	client.Close()
+	target.Close()
+	<-done
+	if got := upstream(); got != 5 {
+		t.Errorf("upstream bytes = %v after the relay ended, want 5", got)
+	}
+	if got := value(t, gather(t, registry), "sluice_relay_ended_total", `cause="clean",mode="forward"`); got != 1 {
+		t.Errorf("clean relays = %v, want 1", got)
 	}
 }
