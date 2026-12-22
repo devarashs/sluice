@@ -51,7 +51,7 @@ no user-space copy.
 {
   "listenAddr": "0.0.0.0:8080",
   "targetAddr": "10.0.0.5:80",
-  "limits": { "maxConnections": 150000, "perClient": { "connectionsPerSecond": 50 } },
+  "limits": { "maxConnections": 200000, "perClient": { "connectionsPerSecond": 50 } },
   "admin": { "listenAddr": "127.0.0.1:9800" }
 }
 ```

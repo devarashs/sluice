@@ -19,9 +19,8 @@ This is the method and the tools. Tuning the host first is in
   pooled buffer per active copy direction (`bufferSize`, 16KiB by default), so
   per-connection memory is higher.
 - **File descriptors per connection.** Six for a forwarded connection on Linux,
-  two through a TLS mode, one at each end of a reverse tunnel. On a stock limit
-  this ceiling is often reached before memory; the table is in
-  [tuning.md](tuning.md).
+  two through a TLS mode, one at each end of a reverse tunnel. This ceiling
+  can be reached before memory; the table is in [tuning.md](tuning.md).
 - **Throughput per connection.** For connections moving data, the limit is CPU
   and copy efficiency. The `splice` path copies in the kernel; the buffered
   path copies through the pooled buffer.
@@ -42,9 +41,9 @@ pointer to [tuning.md](tuning.md) rather than fail.
 **`sluice-capacity`** (`make capacity CONNS=50000`, or
 `go run ./cmd/sluice-capacity -conns 50000`) opens that many concurrent idle
 connections through an in-process forwarder and reports the growth in heap,
-goroutine stacks, and (on Linux) file descriptors per connection. It is a development and sizing tool; it is not built into the
-`sluice` binary or shipped in releases. Raise `ulimit -n` before a large
-run: on Linux it needs eight descriptors per connection, the forwarder's six
+goroutine stacks, and (on Linux) file descriptors per connection.
+It is a development and sizing tool; it is not built into the `sluice` binary
+or shipped in releases. Raise `ulimit -n` before a large run: on Linux it needs eight descriptors per connection, the forwarder's six
 plus the tool's own two.
 
 ## How to size a host
@@ -85,8 +84,8 @@ Read those numbers together with their caveats:
 
 - The ~72KB per connection is the **buffered path on Windows**: two 16KiB
   pooled buffers and bookkeeping on the heap, plus about 32KB of goroutine
-  stacks, and both ends of every connection living in one process. On Linux the `splice` path holds no buffer,
-  and in a real deployment the two ends are separate hosts, so the per-host
+  stacks, and both ends of every connection living in one process. On Linux
+  the `splice` path holds no buffer, and in a real deployment the two ends are separate hosts, so the per-host
   figure is lower. Measure on your Linux target; do not carry this
   number over.
 - The ~920 MB/s is a single loopback connection on a laptop, bounded by that,
