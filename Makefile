@@ -33,6 +33,7 @@ race: ## Run the tests under the race detector (needs cgo)
 	CGO_ENABLED=1 go test -race -count=1 ./...
 
 # go test fuzzes one target of one package at a time.
+# Minimising is capped because it can otherwise use up the whole run.
 FUZZTIME ?= 30s
 FUZZ_TARGETS := \
 	internal/config:FuzzDecode \
@@ -42,7 +43,7 @@ FUZZ_TARGETS := \
 fuzz: ## Fuzz each parser for FUZZTIME (default 30s)
 	@for target in $(FUZZ_TARGETS); do \
 		echo "fuzzing $$target"; \
-		go test -run=^$$ -fuzz="^$${target#*:}$$" -fuzztime=$(FUZZTIME) "./$${target%%:*}" || exit 1; \
+		go test -run=^$$ -fuzz="^$${target#*:}$$" -fuzztime=$(FUZZTIME) -fuzzminimizetime=10x "./$${target%%:*}" || exit 1; \
 	done
 
 vet: ## Vet the module
