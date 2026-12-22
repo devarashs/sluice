@@ -51,7 +51,7 @@ no user-space copy.
 {
   "listenAddr": "0.0.0.0:8080",
   "targetAddr": "10.0.0.5:80",
-  "limits": { "maxConnections": 200000, "perClient": { "connectionsPerSecond": 50 } },
+  "limits": { "maxConnections": 150000, "perClient": { "connectionsPerSecond": 50 } },
   "admin": { "listenAddr": "127.0.0.1:9800" }
 }
 ```
@@ -157,13 +157,17 @@ an address that another connected client holds is refused that binding, and a
 wildcard such as `0.0.0.0:8080` counts as every address on its port. When a
 client reconnects after its network dropped, the server checks whether the old
 session still answers and, if it stays silent for five seconds, closes it and
-hands the address over.
+hands the address over. A client should therefore keep `dialTimeout` above five
+seconds (the default is ten); with less it still recovers, after a few retries.
 
 `limits.maxConnections` on the server is one cap for all user connections, over
 every binding of every client together, and `limits.perClient` counts a user's
 new connections across all public ports. (Up to v0.1.0 each binding had its own
 cap and its own rate, so a value chosen per port may need raising.) At the cap,
-further users wait in the kernel's accept queue. Both are off unless set, and
+further users wait in the kernel's accept queue. The cap is shared, not divided:
+the users of one busy client can fill it and leave other clients' users waiting,
+so leave headroom, or run separate servers for clients that must not affect each
+other. Both are off unless set, and
 the server warns at startup when there is no cap. On the client,
 `limits.maxConnections` caps the tunnelled connections it handles, closing any
 beyond it; v0.1.0 ignored it. `limits.perClient` has no effect there and logs
@@ -180,8 +184,14 @@ have not presented the token yet; `maxClients` counts only clients that have.
 
 | Key | Default | What |
 | --- | --- | --- |
-| `maxPendingClients` | `256` | connections still authenticating; when reached, the oldest from the busiest address is closed to admit a new one |
-| `tunnelPerClient` | 10 per second, burst of `maxClients` | rate limit on new tunnel connections per client address, with the same fields as `limits.perClient`; always on, so raise it if very many clients share one address |
+| `maxPendingClients` | `256`, or `maxClients` if larger | connections still authenticating; when reached, the oldest from the busiest address is closed to admit a new one |
+| `tunnelPerClient` | a tenth of `maxClients` per second, at least 10; burst of `maxClients`, or the rate if larger | rate limit on new tunnel connections per client address, with the same fields as `limits.perClient`; always on |
+
+Both go by the source address of the connection. Behind a TCP load balancer or
+proxy every client has the balancer's address, so they all share one allowance
+and a misbehaving peer uses up everyone's. The defaults leave room for
+`maxClients` clients at one address; limit abusive sources at the balancer. The
+same applies to `limits.perClient` when the public ports are balanced.
 
 ## Operating sluice
 
