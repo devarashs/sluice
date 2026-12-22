@@ -69,4 +69,7 @@ jobs:
         run: make build
 
       - name: Start real instances from the unit
-        run: sudo test/systemd/smoke.sh bin/sluice
+        run: |
+          git fetch --depth=1 origin tag v0.1.0
+          git show "v0.1.0:examples/sluice@.service" > "$RUNNER_TEMP/v0.1.0.service"
+          sudo test/systemd/smoke.sh bin/sluice "$RUNNER_TEMP/v0.1.0.service"

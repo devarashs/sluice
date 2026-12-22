@@ -2,13 +2,16 @@
 # Runs real sluice instances from the shipped systemd unit and the shipped
 # example configs, on a host with a running systemd. CI runs it on Ubuntu.
 #
-#   sudo test/systemd/smoke.sh path/to/sluice
+#   sudo test/systemd/smoke.sh path/to/sluice path/to/v0.1.0/sluice@.service
+#
+# The second argument is the unit shipped with v0.1.0, for the rollback test.
 #
 # It installs into /usr/local/bin, /etc/systemd/system, and /etc/sluice, so
 # run it on a throwaway machine. It refuses to start if /etc/sluice exists.
 set -euo pipefail
 
 binary=$1
+old_unit=$2
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 etc=/etc/sluice
 instances=()
@@ -122,7 +125,13 @@ wait_ready tls-receiver
 wait_ready reverse-server
 cmp /var/lib/sluice/tls-receiver/receiver.crt "$etc/receiver.crt" || fail "receiver certificate changed"
 cmp /var/lib/sluice/reverse-server/reverse-server.crt "$etc/reverse-server.crt" || fail "reverse server certificate changed"
+expect_page 127.0.0.1:18080
 expect_page 127.0.0.1:81
+
+echo "== forward"
+add_instance forward forward forward.json '.targetAddr = "127.0.0.1:10002"'
+start forward
+expect_page 127.0.0.1:8080
 
 echo "== migration from the v0.1.0 layout, as in docs/systemd.md"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
@@ -137,10 +146,11 @@ start old
 cmp /var/lib/sluice/old/old.crt "$work/old.crt" || fail "migration replaced the certificate"
 
 echo "== an old config whose key the service user can read still works in place"
-cp /var/lib/sluice/old/old.crt /var/lib/sluice/old/old.key "$etc/"
-chmod 0644 "$etc/old.crt" "$etc/old.key"
+cp /var/lib/sluice/old/old.crt "$etc/inplace.crt"
+cp /var/lib/sluice/old/old.key "$etc/inplace.key"
+chmod 0644 "$etc/inplace.crt" "$etc/inplace.key"
 add_instance inplace "tls receiver" tls-receiver.json \
-  '.listenAddr = "127.0.0.1:19444" | .admin.listenAddr = "127.0.0.1:9811" | .certFile = "/etc/sluice/old.crt" | .keyFile = "/etc/sluice/old.key"'
+  '.listenAddr = "127.0.0.1:19444" | .admin.listenAddr = "127.0.0.1:9811" | .certFile = "/etc/sluice/inplace.crt" | .keyFile = "/etc/sluice/inplace.key"'
 start inplace
 
 echo "== nothing crashed along the way, and every instance stops cleanly"
@@ -151,5 +161,21 @@ for name in "${instances[@]}"; do
   result=$(systemctl show -p Result --value "sluice@$name")
   [ "$result" = success ] || fail "$name stopped with result $result"
 done
+
+echo "== removing an instance deletes its state"
+systemctl clean --what=state sluice@tls-receiver
+[ ! -e /var/lib/sluice/tls-receiver/receiver.key ] || fail "clean left the receiver key"
+
+echo "== rollback to the v0.1.0 unit, as in docs/systemd.md"
+mv /var/lib/sluice/old/old.crt /var/lib/sluice/old/old.key "$etc/"
+chown root:root "$etc/old.crt" "$etc/old.key"
+chmod 644 "$etc/old.crt" "$etc/old.key"
+jq '.certFile = "/etc/sluice/old.crt" | .keyFile = "/etc/sluice/old.key"' "$etc/old.json" > "$work/config.json"
+install -m 0644 "$work/config.json" "$etc/old.json"
+systemctl clean --what=state sluice@old
+install -m 0644 "$old_unit" /etc/systemd/system/sluice@.service
+systemctl daemon-reload
+start old
+cmp "$etc/old.crt" "$work/old.crt" || fail "rollback replaced the certificate"
 
 echo "PASS"
