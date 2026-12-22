@@ -63,7 +63,9 @@ net.ipv4.tcp_max_syn_backlog = 65535
 
 # System-wide file handles, above the per-process LimitNOFILE so the box as a
 # whole does not run out first. fs.nr_open is the ceiling for that per-process
-# limit.
+# limit. systemd may already have raised both: check with
+# `sysctl fs.file-max fs.nr_open`, and leave out any line whose current value is
+# higher, or it lowers the limit.
 fs.file-max = 4194304
 fs.nr_open = 4194304
 
