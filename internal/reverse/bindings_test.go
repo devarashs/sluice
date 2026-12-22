@@ -204,7 +204,9 @@ func newFreezableProxy(t *testing.T, target string) *freezableProxy {
 func TestReconnectRecoversTheAddressOfADeadSession(t *testing.T) {
 	const token = "reverse-secret"
 	dir := t.TempDir()
-	server := startServerWith(t, serverConfig(t, dir, token), func(s *Server) {
+	cfg := serverConfig(t, dir, token)
+	cfg.MaxClients = 1 // the dead session holds the only slot as well
+	server := startServerWith(t, cfg, func(s *Server) {
 		s.livenessTimeout = 300 * time.Millisecond
 	})
 	pin := filepath.Join(dir, "server.crt")

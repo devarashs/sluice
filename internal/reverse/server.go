@@ -48,8 +48,17 @@ type ServerConfig struct {
 	CertHosts []string `json:"certHosts"`
 	// HandshakeTimeout bounds TLS plus the client hello. Default 10s.
 	HandshakeTimeout config.Duration `json:"handshakeTimeout"`
-	// MaxClients caps simultaneous client sessions. Default 128.
+	// MaxClients caps simultaneous authenticated client sessions. Default 128.
 	MaxClients int `json:"maxClients"`
+	// MaxPendingClients caps tunnel connections that have not authenticated
+	// yet. When it is reached, the oldest connection of the busiest source is
+	// closed to admit a new one. Default 256.
+	MaxPendingClients int `json:"maxPendingClients"`
+	// TunnelPerClient rate-limits new connections to the tunnel address per
+	// client address, separately from limits.perClient, which covers users of
+	// the public ports. It is always on: zero fields take their defaults, 10
+	// connections per second with a burst of maxClients.
+	TunnelPerClient limits.PerClientConfig `json:"tunnelPerClient"`
 }
 
 // Defaults applied by Validate.
@@ -58,6 +67,9 @@ const (
 	DefaultServerKeyFile    = "reverse-server.key"
 	DefaultMaxClients       = 128
 	DefaultHandshakeTimeout = 10 * time.Second
+
+	DefaultMaxPendingClients = 256
+	DefaultTunnelRate        = 10
 )
 
 // Validate applies defaults and checks every field.
@@ -95,7 +107,20 @@ func (c *ServerConfig) Validate() error {
 	if c.MaxClients == 0 {
 		c.MaxClients = DefaultMaxClients
 	}
-	return nil
+	if c.MaxPendingClients < 0 {
+		return config.Invalid("maxPendingClients", "must not be negative, got %d", c.MaxPendingClients)
+	}
+	if c.MaxPendingClients == 0 {
+		c.MaxPendingClients = DefaultMaxPendingClients
+	}
+	if c.TunnelPerClient.ConnectionsPerSecond == 0 {
+		c.TunnelPerClient.ConnectionsPerSecond = DefaultTunnelRate
+		if c.TunnelPerClient.Burst == 0 {
+			// Every client may sit behind one NAT and reconnect at once.
+			c.TunnelPerClient.Burst = max(DefaultTunnelRate, c.MaxClients)
+		}
+	}
+	return c.TunnelPerClient.Validate("tunnelPerClient")
 }
 
 // Server is a bound `sluice reverse server` instance.
@@ -107,6 +132,12 @@ type Server struct {
 	clientCap *limits.Concurrency
 	metrics   *metrics.Connections
 	badClient *logging.Throttle
+
+	// pending and tunnelRate protect the tunnel port before a peer has proved
+	// it holds the token. refused throttles the logging of what they turn away.
+	pending    *pendingSet
+	tunnelRate *limits.PerClient
+	refused    *logging.Throttle
 
 	// bindings makes every public address the property of one session.
 	// openPublic binds one, and livenessTimeout is how long the holder of a
@@ -141,6 +172,11 @@ func NewServer(cfg *ServerConfig, deps app.Deps) (*Server, error) {
 		deps.Logger.Info("loaded certificate", "certFile", cfg.CertFile, "fingerprint", fingerprint)
 	}
 
+	tunnelRate, err := limits.NewPerClient(cfg.TunnelPerClient)
+	if err != nil {
+		return nil, fmt.Errorf("reverse server: %w", err)
+	}
+
 	// A plain TCP listener: handleClient wraps each connection in tls.Server
 	// itself so it can drive the handshake under a deadline. Using tls.Listen
 	// here would wrap it a second time.
@@ -159,6 +195,10 @@ func NewServer(cfg *ServerConfig, deps app.Deps) (*Server, error) {
 		live:      make(map[*listen.Listener]struct{}),
 		bindings:  newRegistry(),
 
+		pending:    newPendingSet(cfg.MaxPendingClients),
+		tunnelRate: tunnelRate,
+		refused:    logging.NewThrottle(time.Second),
+
 		livenessTimeout: livenessTimeout,
 	}
 	s.openPublic = func(addr string) (*listen.Listener, error) { return cfg.Listen(addr, deps.Logger) }
@@ -176,7 +216,8 @@ func (s *Server) Addr() net.Addr {
 }
 
 // Serve accepts client sessions until ctx ends, then stops and waits for the
-// sessions in flight to finish.
+// sessions in flight to finish. It returns early only if the tunnel listener
+// is closed by something else.
 func (s *Server) Serve(ctx context.Context) error {
 	s.deps.Logger.Info("reverse server", "tunnel", s.Addr().String(), "maxClients", s.cfg.MaxClients)
 	s.deps.Ready.Set(nil)
@@ -188,41 +229,65 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.tunnel.Close()
 	}()
 
+	err := s.acceptClients(ctx, &sessions)
+	sessions.Wait()
+	return err
+}
+
+// acceptClients hands every admissible tunnel connection to its own goroutine
+// until ctx ends.
+func (s *Server) acceptClients(ctx context.Context, sessions *sync.WaitGroup) error {
+	var backoff time.Duration
 	for {
 		raw, err := s.tunnel.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
-				break
+				return nil
 			}
-			s.deps.Logger.Warn("tunnel accept failed", "error", err)
+			if errors.Is(err, net.ErrClosed) {
+				return fmt.Errorf("reverse server: tunnel listener closed unexpectedly: %w", err)
+			}
+			// Most likely out of descriptors, which retrying at once would
+			// turn into a busy loop.
+			backoff = listen.NextAcceptBackoff(backoff)
+			s.refused.Log(s.deps.Logger, slog.LevelWarn, "tunnel accept failed; retrying", "error", err, "retryIn", backoff)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return nil
+			}
 			continue
 		}
-		if !s.clientCap.TryAcquire() {
-			s.deps.Logger.Warn("client rejected: at maxClients", "maxClients", s.cfg.MaxClients, "client", raw.RemoteAddr().String())
+		backoff = 0
+
+		if addr, ok := limits.ClientAddr(raw.RemoteAddr()); ok && !s.tunnelRate.Allow(addr) {
+			s.refused.Log(s.deps.Logger, slog.LevelWarn, "tunnel connection refused by rate limit", "client", addr.String())
 			raw.Close()
 			continue
+		}
+		entry, displaced := s.pending.add(raw)
+		if displaced {
+			s.refused.Log(s.deps.Logger, slog.LevelWarn, "too many unauthenticated tunnel connections; closed one to admit another", "maxPendingClients", s.cfg.MaxPendingClients)
 		}
 		sessions.Add(1)
 		go func() {
 			defer sessions.Done()
-			defer s.clientCap.Release()
-			s.handleClient(ctx, raw)
+			defer s.pending.remove(entry)
+			s.handleClient(ctx, raw, entry)
 		}()
 	}
-	sessions.Wait()
-	return nil
 }
 
 // handleClient runs one client session start to finish: TLS, authenticate,
 // bind the requested public addresses, then multiplex user connections over
 // yamux until the session ends.
-func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
+func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingConn) {
 	clientAddr := raw.RemoteAddr().String()
 	tracked := &trackedConn{Conn: raw}
 	conn := tls.Server(tracked, s.tlsConfig)
 
 	// One deadline covers the TLS handshake and the client hello together, so
-	// a peer that connects and stalls cannot hold the slot.
+	// a peer that connects and stalls is cut off.
 	_ = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
 	if err := conn.HandshakeContext(ctx); err != nil {
 		s.badClient.Log(s.deps.Logger, slog.LevelWarn, "client tls handshake failed", "client", clientAddr, "error", err)
@@ -237,16 +302,33 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 		conn.Close()
 		return
 	}
-	_ = raw.SetDeadline(time.Time{})
-
+	// Authenticated: move from the pending set to a session slot. A connection
+	// displaced before it got there is already closed.
 	self := newTenant(clientAddr, tracked)
-	listeners, results := s.bindAll(ctx, hello.Bindings, self)
-	defer s.unbind(listeners, self)
-	if err := WriteServerHello(conn, ServerHello{Status: StatusAccepted, Results: results}); err != nil {
-		s.deps.Logger.Warn("failed to send server hello", "client", clientAddr, "error", err)
+	if !s.acquireSlot(ctx, hello.Bindings, self) {
+		s.refused.Log(s.deps.Logger, slog.LevelWarn, "client rejected: at maxClients", "maxClients", s.cfg.MaxClients, "client", clientAddr)
+		_ = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
+		_ = WriteServerHello(conn, ServerHello{Status: StatusError})
 		conn.Close()
 		return
 	}
+	defer s.clientCap.Release()
+	if !s.pending.remove(entry) {
+		conn.Close()
+		return
+	}
+
+	listeners, results := s.bindAll(ctx, hello.Bindings, self)
+	defer s.unbind(listeners, self)
+	// The reply gets a deadline of its own, since binding may have used up the
+	// first, so a peer that stops reading cannot hold the session slot.
+	_ = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
+	if err := WriteServerHello(conn, ServerHello{Status: StatusAccepted, Results: results}); err != nil {
+		s.deps.Logger.Warn("failed to send server hello", "client", clientAddr, "error", err)
+		raw.Close()
+		return
+	}
+	_ = raw.SetDeadline(time.Time{})
 	bound := countBound(results)
 	if bound == 0 {
 		s.deps.Logger.Warn("no requested address could be bound; dropping client", "client", clientAddr)
@@ -270,6 +352,29 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 	session.Close()
 	conn.Close()
 	s.deps.Logger.Info("client disconnected", "client", clientAddr)
+}
+
+// acquireSlot takes a session slot. When none is free, the slot may be held by
+// this very client's previous session, which lost its network without a FIN, so
+// sessions that hold the wanted addresses and no longer answer are closed first.
+func (s *Server) acquireSlot(ctx context.Context, bindings []Binding, self *tenant) bool {
+	if s.clientCap.TryAcquire() {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, bindBudgetProbes*s.livenessTimeout)
+	defer cancel()
+	evicted := false
+	for _, b := range bindings {
+		resolved, err := net.ResolveTCPAddr("tcp", b.PublicAddr)
+		if err != nil {
+			continue // bindAll reports it, if it comes to that
+		}
+		addr := canonicalAddr(resolved)
+		if holder := s.bindings.holder(addr, self); holder != nil && s.evictIfDead(ctx, holder, self, addr) == nil {
+			evicted = true
+		}
+	}
+	return evicted && s.clientCap.Acquire(ctx) == nil
 }
 
 // boundListener pairs a bound public listener with the id the client gave the

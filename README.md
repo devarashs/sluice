@@ -159,6 +159,14 @@ client reconnects after its network dropped, the server checks whether the old
 session still answers and, if it stays silent for five seconds, closes it and
 hands the address over.
 
+Two optional server settings bound what the tunnel port spends on peers that
+have not presented the token yet; `maxClients` counts only clients that have.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `maxPendingClients` | `256` | connections still authenticating; when reached, the oldest from the busiest address is closed to admit a new one |
+| `tunnelPerClient` | 10 per second, burst of `maxClients` | rate limit on new tunnel connections per client address, with the same fields as `limits.perClient`; always on, so raise it if very many clients share one address |
+
 ## Operating sluice
 
 **Admin endpoints.** Every mode serves, on `admin.listenAddr` (default

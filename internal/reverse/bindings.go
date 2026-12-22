@@ -154,6 +154,21 @@ func newRegistry() *registry {
 func (r *registry) claim(addr netip.AddrPort, t *tenant) *tenant {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if holder := r.holderLocked(addr, t); holder != nil {
+		return holder
+	}
+	r.byPort[addr.Port()] = append(r.byPort[addr.Port()], claim{addr: addr.Addr(), tenant: t})
+	return nil
+}
+
+// holder is the tenant that stands in the way of t claiming addr, if any.
+func (r *registry) holder(addr netip.AddrPort, t *tenant) *tenant {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.holderLocked(addr, t)
+}
+
+func (r *registry) holderLocked(addr netip.AddrPort, t *tenant) *tenant {
 	for _, held := range r.byPort[addr.Port()] {
 		same := held.addr == addr.Addr()
 		overlaps := same || held.addr.IsUnspecified() || addr.Addr().IsUnspecified()
@@ -161,7 +176,6 @@ func (r *registry) claim(addr netip.AddrPort, t *tenant) *tenant {
 			return held.tenant
 		}
 	}
-	r.byPort[addr.Port()] = append(r.byPort[addr.Port()], claim{addr: addr.Addr(), tenant: t})
 	return nil
 }
 
@@ -249,20 +263,29 @@ func (s *Server) claim(ctx context.Context, addr netip.AddrPort, t *tenant) erro
 		if holder == t {
 			return errAddressRepeated
 		}
-		if _, alive := t.alive[holder]; alive {
-			return errAddressTaken
+		if err := s.evictIfDead(ctx, holder, t, addr); err != nil {
+			return err
 		}
-		if !holder.dead(ctx, s.livenessTimeout) {
-			t.alive[holder] = struct{}{}
-			return errAddressTaken
-		}
-		s.deps.Logger.Warn("closing a client session that stopped answering; another client wants its address",
-			"client", holder.client, "newClient", t.client, "address", addr.String())
-		holder.evict()
-		select {
-		case <-holder.released:
-		case <-ctx.Done():
-			return errBindingsAbandoned
-		}
+	}
+}
+
+// evictIfDead closes holder's session if its peer no longer answers and waits
+// for its addresses to come free. An error means holder keeps them.
+func (s *Server) evictIfDead(ctx context.Context, holder, t *tenant, addr netip.AddrPort) error {
+	if _, alive := t.alive[holder]; alive {
+		return errAddressTaken
+	}
+	if !holder.dead(ctx, s.livenessTimeout) {
+		t.alive[holder] = struct{}{}
+		return errAddressTaken
+	}
+	s.deps.Logger.Warn("closing a client session that stopped answering; another client wants its address",
+		"client", holder.client, "newClient", t.client, "address", addr.String())
+	holder.evict()
+	select {
+	case <-holder.released:
+		return nil
+	case <-ctx.Done():
+		return errBindingsAbandoned
 	}
 }
