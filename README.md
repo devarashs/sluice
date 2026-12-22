@@ -74,14 +74,15 @@ On the receiver (the target side):
 {
   "listenAddr": "0.0.0.0:9443",
   "targetAddr": "127.0.0.1:10002",
-  "certFile": "/etc/sluice/receiver.crt",
-  "keyFile": "/etc/sluice/receiver.key"
+  "certFile": "receiver.crt",
+  "keyFile": "receiver.key"
 }
 ```
 
 ```bash
 sluice tls receiver -config receiver.json
-# On first start it logs the certificate's fingerprint and writes receiver.crt.
+# On first start it logs the certificate's fingerprint and writes receiver.crt
+# and receiver.key to the directory it runs in.
 ```
 
 Copy `receiver.crt` to the entry host, then on the entry (the client side):
@@ -119,14 +120,15 @@ On the public server:
 {
   "tunnelListenAddr": "0.0.0.0:9000",
   "token": "a-long-random-shared-secret",
-  "certFile": "/etc/sluice/reverse-server.crt",
-  "keyFile": "/etc/sluice/reverse-server.key"
+  "certFile": "reverse-server.crt",
+  "keyFile": "reverse-server.key"
 }
 ```
 
 ```bash
 sluice reverse server -config reverse-server.json
-# Logs the certificate fingerprint and writes reverse-server.crt on first start.
+# On first start it logs the certificate fingerprint and writes
+# reverse-server.crt and reverse-server.key to the directory it runs in.
 ```
 
 Copy `reverse-server.crt` to the client host, then beside the private services:
@@ -178,7 +180,9 @@ silently disable a limit. See the files in [`examples/`](examples) for every
 field.
 
 **Deployment.** A templated systemd unit is in
-[`examples/sluice@.service`](examples/sluice@.service), and tuning for high
+[`examples/sluice@.service`](examples/sluice@.service); setting it up, running
+several instances, and moving from the v0.1.0 unit are in
+[`docs/systemd.md`](docs/systemd.md). Tuning for high
 connection counts — file-descriptor limits and the kernel settings that matter
 — is in [`docs/tuning.md`](docs/tuning.md).
 

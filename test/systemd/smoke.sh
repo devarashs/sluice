@@ -42,7 +42,7 @@ trap cleanup EXIT
 # one instance, changing only what the filter changes.
 add_instance() {
   jq "${4:-.}" "$repo/examples/$3" > "$work/config.json"
-  install -m 0644 "$work/config.json" "$etc/$1.json"
+  install -m 0600 "$work/config.json" "$etc/$1.json"
   echo "SLUICE_CMD=$2" > "$etc/$1.cmd"
   instances+=("$1")
 }
@@ -92,5 +92,64 @@ add_instance tls-receiver "tls receiver" tls-receiver.json
 start reverse-server
 start tls-receiver
 wait_ready reverse-server
+systemd-analyze verify --recursive-errors=no sluice@reverse-server.service ||
+  fail "systemd-analyze verify"
+
+echo "== generated keys are private to the instance"
+for key in reverse-server/reverse-server.key tls-receiver/receiver.key; do
+  mode=$(stat -L -c %a "/var/lib/sluice/$key")
+  [ "$mode" = 600 ] || fail "$key has mode $mode, want 600"
+done
+if runuser -u nobody -- cat /var/lib/sluice/tls-receiver/receiver.key >/dev/null 2>&1; then
+  fail "another user can read the receiver key"
+fi
+
+echo "== clients on the same host, and a port below 1024"
+cp /var/lib/sluice/reverse-server/reverse-server.crt /var/lib/sluice/tls-receiver/receiver.crt "$etc/"
+chmod 0644 "$etc"/*.crt
+add_instance reverse-client "reverse client" reverse-client.json \
+  '.serverAddr = "127.0.0.1:9000" | .bindings = [{publicAddr: "127.0.0.1:18080", targetAddr: "127.0.0.1:10002"}]'
+add_instance tls-entry "tls entry" tls-entry.json \
+  '.listenAddr = "127.0.0.1:81" | .receiverAddr = "127.0.0.1:9443"'
+start reverse-client
+start tls-entry
+expect_page 127.0.0.1:18080
+expect_page 127.0.0.1:81
+
+echo "== a restart keeps the certificate the clients pinned"
+systemctl restart sluice@tls-receiver sluice@reverse-server
+wait_ready tls-receiver
+wait_ready reverse-server
+cmp /var/lib/sluice/tls-receiver/receiver.crt "$etc/receiver.crt" || fail "receiver certificate changed"
+cmp /var/lib/sluice/reverse-server/reverse-server.crt "$etc/reverse-server.crt" || fail "reverse server certificate changed"
+expect_page 127.0.0.1:81
+
+echo "== migration from the v0.1.0 layout, as in docs/systemd.md"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+  -subj /CN=sluice -keyout "$etc/old.key" -out "$etc/old.crt" 2>/dev/null
+chmod 0600 "$etc/old.key"
+cp "$etc/old.crt" "$work/old.crt"
+add_instance old "tls receiver" tls-receiver.json \
+  '.listenAddr = "127.0.0.1:19443" | .admin.listenAddr = "127.0.0.1:9810" | .certFile = "old.crt" | .keyFile = "old.key"'
+install -d -m700 /var/lib/sluice/old
+mv "$etc/old.crt" "$etc/old.key" /var/lib/sluice/old/
+start old
+cmp /var/lib/sluice/old/old.crt "$work/old.crt" || fail "migration replaced the certificate"
+
+echo "== an old config whose key the service user can read still works in place"
+cp /var/lib/sluice/old/old.crt /var/lib/sluice/old/old.key "$etc/"
+chmod 0644 "$etc/old.crt" "$etc/old.key"
+add_instance inplace "tls receiver" tls-receiver.json \
+  '.listenAddr = "127.0.0.1:19444" | .admin.listenAddr = "127.0.0.1:9811" | .certFile = "/etc/sluice/old.crt" | .keyFile = "/etc/sluice/old.key"'
+start inplace
+
+echo "== nothing crashed along the way, and every instance stops cleanly"
+for name in "${instances[@]}"; do
+  restarts=$(systemctl show -p NRestarts --value "sluice@$name")
+  [ "$restarts" = 0 ] || fail "$name restarted $restarts times"
+  systemctl stop "sluice@$name"
+  result=$(systemctl show -p Result --value "sluice@$name")
+  [ "$result" = success ] || fail "$name stopped with result $result"
+done
 
 echo "PASS"
