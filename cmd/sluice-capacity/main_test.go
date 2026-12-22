@@ -22,10 +22,10 @@ func TestMeasureCountsStacksAndDescriptors(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		return
 	}
-	// The pool may hold a few spare pipes, so allow a little above the cost.
+	// Leave a little room for anything the process opened for itself.
 	perConn := got.perConnection(got.descriptors)
-	if perConn < process.DescriptorsPerForward || perConn > process.DescriptorsPerForward+0.5 {
-		t.Errorf("descriptors per connection = %.2f, want %d", perConn, process.DescriptorsPerForward)
+	if perConn < process.DescriptorsPerIdleForward || perConn > process.DescriptorsPerForward+0.5 {
+		t.Errorf("descriptors per connection = %.2f, want %d", perConn, process.DescriptorsPerIdleForward)
 	}
 }
 

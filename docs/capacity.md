@@ -18,8 +18,8 @@ This is the method and the tools. Tuning the host first is in
   platforms without `splice`, and on the TLS and reverse paths, sluice holds a
   pooled buffer per active copy direction (`bufferSize`, 16KiB by default), so
   per-connection memory is higher.
-- **File descriptors per connection.** Six for a forwarded connection on Linux,
-  two through a TLS mode, one at each end of a reverse tunnel. This ceiling
+- **File descriptors per connection.** Two for an idle forwarded connection
+  on Linux and up to six while it moves data, two through a TLS mode, one at each end of a reverse tunnel. This ceiling
   can be reached before memory; the table is in [tuning.md](tuning.md).
 - **Throughput per connection.** For connections moving data, the limit is CPU
   and copy efficiency. The `splice` path copies in the kernel; the buffered
@@ -43,8 +43,9 @@ pointer to [tuning.md](tuning.md) rather than fail.
 connections through an in-process forwarder and reports the growth in heap,
 goroutine stacks, and (on Linux) file descriptors per connection.
 It is a development and sizing tool; it is not built into the `sluice` binary
-or shipped in releases. Raise `ulimit -n` before a large run: on Linux it needs eight descriptors per connection, the forwarder's six
-plus the tool's own two.
+or shipped in releases. Raise `ulimit -n` before a large run: on Linux it needs
+four descriptors per connection, two for the forwarder and two for the tool,
+and some spare for connections being opened.
 
 ## How to size a host
 
@@ -54,7 +55,8 @@ plus the tool's own two.
 2. Run `sluice-capacity` on that host at a realistic connection count for your
    traffic. Divide your memory budget for the relay by the reported
    per-connection memory to get a memory-bound connection ceiling, and the
-   open-file limit by the reported descriptors to get a descriptor-bound one.
+   open-file limit by the reported descriptors to get a descriptor-bound one for
+   idle connections; use six per connection if most are busy at once.
    Leave room in the memory budget for kernel socket memory, which the tool
    does not count.
 3. Run `make bench` for throughput and setup rate, and for data-heavy traffic

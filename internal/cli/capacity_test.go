@@ -41,7 +41,7 @@ func TestUnitFileLimitCoversForwardExample(t *testing.T) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if needed := cfg.Limits.MaxConnections * process.DescriptorsPerForward; needed >= limit {
-		t.Errorf("forward.json allows %d connections, which need %d descriptors; the unit allows %d", cfg.Limits.MaxConnections, needed, limit)
+	if needed := cfg.Limits.MaxConnections * process.DescriptorsPerBusyForward; needed >= limit {
+		t.Errorf("forward.json allows %d connections, which need %d descriptors when busy; the unit allows %d", cfg.Limits.MaxConnections, needed, limit)
 	}
 }

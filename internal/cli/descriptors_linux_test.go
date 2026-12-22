@@ -70,7 +70,7 @@ func TestDescriptorsPerConnection(t *testing.T) {
 		addr  string
 		costs []cost
 	}{
-		{"forward", forwardAddr, []cost{{"forward", forward, 2, process.DescriptorsPerForward - 2}}},
+		{"forward", forwardAddr, []cost{{"forward", forward, process.DescriptorsPerIdleForward, 0}}},
 		{"tls", entryAddr, []cost{{"tls entry", entry, 2, 0}, {"tls receiver", receiver, 2, 0}}},
 		{"reverse", publicAddr, []cost{{"reverse server", server, 1, 0}, {"reverse client", client, 1, 0}}},
 	}
@@ -89,7 +89,7 @@ func TestDescriptorsPerConnection(t *testing.T) {
 					pipes:   before[i].pipes + connections*cost.pipes,
 				}
 				var got descriptors
-				if !eventually(func() bool { got = cost.process.descriptors(t); return got == want }) {
+				if !eventually(func() bool { cost.process.collect(t); got = cost.process.descriptors(t); return got == want }) {
 					t.Errorf("%s with %d idle connections: %+v, started from %+v, want %+v", cost.name, connections, got, before[i], want)
 				}
 			}
@@ -103,7 +103,24 @@ type descriptors struct {
 }
 
 type sluiceProcess struct {
-	pid int
+	pid   int
+	admin string
+}
+
+// collect makes the process run a garbage collection. Go keeps used pipes in a
+// pool that only collections empty, and the test is about what connections
+// hold, not about what the pool still has from opening them.
+func (p *sluiceProcess) collect(t *testing.T) {
+	t.Helper()
+	client := http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	response, err := client.Get("http://" + p.admin + "/debug/pprof/heap?gc=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (p *sluiceProcess) descriptors(t *testing.T) descriptors {
@@ -178,7 +195,7 @@ func startSluice(t *testing.T, dir, admin, name string, command []string, cfg ma
 	if !ready {
 		t.Fatalf("%s did not become ready", name)
 	}
-	return &sluiceProcess{pid: cmd.Process.Pid}
+	return &sluiceProcess{pid: cmd.Process.Pid, admin: admin}
 }
 
 // openIdle opens a connection, proves it reaches the target and back, and

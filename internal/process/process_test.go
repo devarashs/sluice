@@ -112,8 +112,8 @@ func TestLogFileLimit(t *testing.T) {
 		limit FileLimit
 		want  []string
 	}{
-		{"low", FileLimit{Supported: true, Soft: 6000, Hard: 6000}, []string{"level=WARN", "maxForwardConnections=1000"}},
-		{"enough", FileLimit{Supported: true, Soft: 1048576, Hard: 1048576}, []string{"level=INFO", "maxForwardConnections=174762"}},
+		{"low", FileLimit{Supported: true, Soft: 6000, Hard: 6000}, []string{"level=WARN", "maxIdleForwards=3000", "maxBusyForwards=1000"}},
+		{"enough", FileLimit{Supported: true, Soft: 1048576, Hard: 1048576}, []string{"level=INFO", "maxIdleForwards=524288", "maxBusyForwards=174762"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -29,16 +29,18 @@ type Config struct {
 // written as bytes. Below this the collector would run almost continuously.
 const MinimumMemoryLimit = 16 * config.MiB
 
-// DescriptorsPerForward is what one connection through `sluice forward` costs
-// on Linux: a socket on each side, plus the two ends of a splice pipe for each
-// direction. The standard library takes the pipe before it waits for data, so
-// an idle connection holds all six. The TLS modes hold two and each end of a
-// reverse tunnel one; docs/tuning.md has the table, and a Linux test in
-// internal/cli counts them in running processes.
-const DescriptorsPerForward = 6
+// What one connection through `sluice forward` costs on Linux. Idle, it is a
+// socket on each side. While a direction is moving data it also holds the two
+// ends of a splice pipe, so a connection busy both ways holds six. The TLS modes
+// always hold two and each end of a reverse tunnel one; docs/tuning.md has the
+// table, and a Linux test in internal/cli counts them in running processes.
+const (
+	DescriptorsPerIdleForward = 2
+	DescriptorsPerBusyForward = 6
+)
 
 // LowFileLimit is the open-file soft limit below which Apply warns. 65536 is
-// roughly 10k forwarded connections, far under what this process is built for.
+// roughly 10k busy forwarded connections, far under what this process is built for.
 const LowFileLimit = 65536
 
 // Validate rejects settings that cannot be applied safely. prefix is the JSON
@@ -117,7 +119,8 @@ func logFileLimit(limit FileLimit, logger *slog.Logger) {
 		level, message = slog.LevelWarn, "open-file limit is low; raise it with systemd LimitNOFILE or ulimit -n"
 	}
 	logger.Log(context.Background(), level, message,
-		"soft", limit.Soft, "hard", limit.Hard, "maxForwardConnections", limit.Soft/DescriptorsPerForward)
+		"soft", limit.Soft, "hard", limit.Hard,
+		"maxIdleForwards", limit.Soft/DescriptorsPerIdleForward, "maxBusyForwards", limit.Soft/DescriptorsPerBusyForward)
 }
 
 // readGCPercent returns the GOGC value in force. The runtime offers no

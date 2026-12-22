@@ -10,15 +10,18 @@ in each process on Linux:
 
 | Mode | Descriptors per connection | What they are |
 | --- | --- | --- |
-| `forward` | 6 | client socket, target socket, and a `splice` pipe (two ends) per direction |
+| `forward`, idle | 2 | client socket and target socket |
+| `forward`, moving data both ways | 6 | the same, and a `splice` pipe (two ends) per direction |
 | `tls entry`, `tls receiver` | 2 | one socket on each side |
 | `reverse server`, `reverse client` | 1 | the user or target socket; the tunnel itself is one shared socket |
 
-The pipes are what keep forwarded bytes out of user space. Go takes them before
-it waits for data, so an idle forwarded connection holds all six too. A host
-forwarding 500,000 concurrent connections therefore needs a bit over 3,000,000
-descriptors. A test (`internal/cli/descriptors_linux_test.go`) counts these in
-running processes on every change.
+The pipes are what keep forwarded bytes out of user space. A connection holds
+one only while bytes are moving in that direction, or waiting for a slow reader.
+So a host with 500,000 mostly idle forwarded connections needs a bit over
+1,000,000 descriptors, and up to 3,000,000 if all of them were busy both ways at
+once. After a burst Go keeps spare pipes for a few minutes before it closes
+them. A test (`internal/cli/descriptors_linux_test.go`) counts the idle figures
+in running processes on every change.
 
 ## File descriptors
 
@@ -36,7 +39,8 @@ LimitNOFILE=1048576
 ```
 
 Keep it above `limits.maxConnections` times the figure in the table: 1048576 is
-enough for about 170,000 forwarded connections or 500,000 through a TLS mode.
+enough for about 170,000 forwarded connections that are all busy, or 500,000
+that are idle or go through a TLS mode.
 To go higher, raise `fs.nr_open` first (below; the kernel default is 1048576
 and no process limit can exceed it), then `LimitNOFILE` with
 `systemctl edit sluice@<name>`. Outside
@@ -126,6 +130,8 @@ Bring the mode up, drive representative traffic, and watch:
 
 - `sluice_connections_active` and `sluice_connections_accepted_total` on the
   admin `/metrics` for the load actually reached.
+- `sluice_relay_bytes_total` for traffic. `forward` and the `tls` modes count
+  bytes as they move; the `reverse` modes add them when a connection ends.
 - Resident memory (`/proc/<pid>/status` `VmRSS`) divided by
   `sluice_connections_active` for the per-connection cost, which is what turns
   a memory budget into a connection ceiling.
