@@ -5,10 +5,20 @@ but the process can only use headroom the kernel gives it. The defaults on a
 stock Ubuntu or Debian box are set for interactive use, not for a relay holding
 hundreds of thousands of sockets. This is what to raise and why.
 
-The one figure to keep in mind: **every relayed connection costs two file
-descriptors** — one to the client, one to the target or tunnel. A host serving
-500,000 concurrent connections needs a bit over 1,000,000 descriptors for the
-relay alone.
+The figure to keep in mind is how many **file descriptors one connection costs**
+in each process on Linux:
+
+| Mode | Descriptors per connection | What they are |
+| --- | --- | --- |
+| `forward` | 6 | client socket, target socket, and a `splice` pipe (two ends) per direction |
+| `tls entry`, `tls receiver` | 2 | one socket on each side |
+| `reverse server`, `reverse client` | 1 | the user or target socket; the tunnel itself is one shared socket |
+
+The pipes are what keep forwarded bytes out of user space. Go takes them before
+it waits for data, so an idle forwarded connection holds all six too. A host
+forwarding 500,000 concurrent connections therefore needs a bit over 3,000,000
+descriptors. A test (`internal/cli/descriptors_linux_test.go`) counts these in
+running processes on every change.
 
 ## File descriptors
 
@@ -25,7 +35,11 @@ Under systemd, set it on the unit — the shipped
 LimitNOFILE=1048576
 ```
 
-Keep it at or above twice the `limits.maxConnections` in the config. Outside
+Keep it above `limits.maxConnections` times the figure in the table: 1048576 is
+enough for about 170,000 forwarded connections or 500,000 through a TLS mode.
+To go higher, raise `fs.nr_open` first (below; the kernel default is 1048576
+and no process limit can exceed it), then `LimitNOFILE` with
+`systemctl edit sluice@<name>`. Outside
 systemd, raise it for the service user in `/etc/security/limits.d/sluice.conf`:
 
 ```
@@ -48,9 +62,12 @@ net.core.somaxconn = 65535
 net.ipv4.tcp_max_syn_backlog = 65535
 
 # System-wide file handles, above the per-process LimitNOFILE so the box as a
-# whole does not run out first.
-fs.file-max = 2097152
-fs.nr_open = 2097152
+# whole does not run out first. fs.nr_open is the ceiling for that per-process
+# limit. systemd may already have raised both: check with
+# `sysctl fs.file-max fs.nr_open`, and leave out any line whose current value is
+# higher, or it lowers the limit.
+fs.file-max = 4194304
+fs.nr_open = 4194304
 
 # Local source ports for the connections sluice dials outward (forward
 # targets, tls receivers, reverse local targets). Without a wide range a busy
@@ -73,6 +90,14 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 87380 16777216
 net.ipv4.tcp_wmem = 4096 65536 16777216
+
+# Pipe buffers for `sluice forward`. Go asks for 1MiB per splice pipe, but once
+# one user's pipes pass this many pages (16384, or 64MiB, by default) the kernel
+# gives that user's new pipes a much smaller buffer, which means more system
+# calls for bulk transfers. 0 removes the limit. It bounds what a local user
+# can pin in kernel memory, so change it only on a dedicated host, and measure
+# whether it helps your traffic.
+# fs.pipe-user-pages-soft = 0
 ```
 
 ## sluice's own knobs
@@ -105,5 +130,5 @@ Bring the mode up, drive representative traffic, and watch:
   `sluice_connections_active` for the per-connection cost, which is what turns
   a memory budget into a connection ceiling.
 - `go_goroutines` and the GC pause metrics for runtime pressure.
-- `ss -s` and the descriptor count in `/proc/<pid>/limits` for headroom before
-  the ceilings above.
+- `process_open_fds` against `process_max_fds` on `/metrics`, and `ss -s`, for
+  headroom before the ceilings above.

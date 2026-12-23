@@ -44,7 +44,7 @@ lint: fmt vet ## Formatting and vet
 bench: ## Run the throughput and setup-rate benchmarks (see docs/capacity.md)
 	go test -bench=. -benchmem -run=^$$ ./internal/bench/
 
-capacity: ## Measure heap per idle connection (CONNS overrides the count)
+capacity: ## Measure memory and descriptors per idle connection (CONNS overrides the count)
 	go run ./cmd/sluice-capacity -conns $(or $(CONNS),10000)
 
 dist: ## Cross-compile every release platform into ./dist with a checksums file
