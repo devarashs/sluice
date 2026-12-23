@@ -61,7 +61,8 @@ LimitNOFILE=1048576
 
 Restart=on-failure
 RestartSec=2s
-# Allow the graceful drain to finish; keep this above listener.drainTimeout.
+# Allow the graceful drain to finish; keep this above shutdownDelay (0 unless
+# set) plus listener.drainTimeout (30s by default), with a few seconds to spare.
 TimeoutStopSec=45s
 
 [Install]
