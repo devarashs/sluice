@@ -97,6 +97,61 @@ func TestDescriptorsPerConnection(t *testing.T) {
 	}
 }
 
+// TestDescriptorsPerBusyForward fills connections until nobody reads in either
+// direction, so both are stuck mid-transfer, which is when a forwarded
+// connection costs the most.
+func TestDescriptorsPerBusyForward(t *testing.T) {
+	const connections = 10
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go flood(conn)
+		}
+	}()
+
+	addr := freeAddrs(t, 2)
+	forward := startSluice(t, t.TempDir(), addr[1], "forward", []string{"forward"}, map[string]any{
+		"listenAddr": addr[0], "targetAddr": listener.Addr().String(),
+	})
+	before := forward.descriptors(t)
+	for range connections {
+		conn, err := net.DialTimeout("tcp", addr[0], 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		go flood(conn)
+	}
+
+	want := descriptors{
+		sockets: before.sockets + connections*2,
+		pipes:   before.pipes + connections*(process.DescriptorsPerBusyForward-2),
+	}
+	var got descriptors
+	if !eventually(func() bool { forward.collect(t); got = forward.descriptors(t); return got == want }) {
+		t.Errorf("%d busy connections: %+v, started from %+v, want %+v", connections, got, before, want)
+	}
+}
+
+// flood writes to conn, and never reads, until conn is closed.
+func flood(conn net.Conn) {
+	defer conn.Close()
+	data := make([]byte, 64<<10)
+	for {
+		if _, err := conn.Write(data); err != nil {
+			return
+		}
+	}
+}
+
 // descriptors counts the open descriptors of a process that connections cost.
 type descriptors struct {
 	sockets, pipes int
