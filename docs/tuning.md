@@ -41,10 +41,19 @@ LimitNOFILE=1048576
 Keep it above `limits.maxConnections` times the figure in the table: 1048576 is
 enough for about 170,000 forwarded connections that are all busy, or 500,000
 that are idle or go through a TLS mode.
+
+A cap sized for idle connections, such as 500,000, does not fit if they all
+become busy. Past the limit, connections that are already open keep working,
+because a relay that cannot get a pipe copies through a buffer instead, but new
+connections fail until descriptors are free again.
+
+Not holding a pipe while idle costs a few system calls each time a connection
+wakes up. That is about 8% on small request-and-reply traffic within one host,
+and it matters less the longer the network round trip is.
+
 To go higher, raise `fs.nr_open` first (below; the kernel default is 1048576
 and no process limit can exceed it), then `LimitNOFILE` with
-`systemctl edit sluice@<name>`. Outside
-systemd, raise it for the service user in `/etc/security/limits.d/sluice.conf`:
+`systemctl edit sluice@<name>`. Outside systemd, raise it for the service user in `/etc/security/limits.d/sluice.conf`:
 
 ```
 sluice   soft   nofile   1048576
