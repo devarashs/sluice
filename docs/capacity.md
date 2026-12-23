@@ -12,11 +12,15 @@ This is the method and the tools. Tuning the host first is in
 ## What decides capacity
 
 - **Memory per connection.** The ceiling for idle or low-traffic connections.
-  On Linux a forwarded TCP connection is two kernel sockets joined by `splice`,
-  so sluice holds only goroutine stacks and bookkeeping per connection. On
+  On Linux a forwarded TCP connection is two kernel sockets joined by `splice`
+  pipes, so sluice itself holds goroutine stacks and bookkeeping per connection.
+  The stacks are a large part of that. On
   platforms without `splice`, and on the TLS and reverse paths, sluice holds a
   pooled buffer per active copy direction (`bufferSize`, 16KiB by default), so
   per-connection memory is higher.
+- **File descriptors per connection.** Six for a forwarded connection on Linux,
+  two through a TLS mode, one at each end of a reverse tunnel. This ceiling
+  can be reached before memory; the table is in [tuning.md](tuning.md).
 - **Throughput per connection.** For connections moving data, the limit is CPU
   and copy efficiency. The `splice` path copies in the kernel; the buffered
   path copies through the pooled buffer.
@@ -41,9 +45,11 @@ pointer to [tuning.md](tuning.md) rather than fail.
 
 **`sluice-capacity`** (`make capacity CONNS=50000`, or
 `go run ./cmd/sluice-capacity -conns 50000`) opens that many concurrent idle
-connections through an in-process forwarder and reports the heap growth per
-connection. It is a development and sizing tool; it is not built into the
-`sluice` binary or shipped in releases. Raise `ulimit -n` before a large run.
+connections through an in-process forwarder and reports the growth in heap,
+goroutine stacks, and (on Linux) file descriptors per connection.
+It is a development and sizing tool; it is not built into the `sluice` binary
+or shipped in releases. Raise `ulimit -n` before a large run: on Linux it needs eight descriptors per connection, the forwarder's six
+plus the tool's own two.
 
 ## How to size a host
 
@@ -52,7 +58,10 @@ connection. It is a development and sizing tool; it is not built into the
    not sluice's.
 2. Run `sluice-capacity` on that host at a realistic connection count for your
    traffic. Divide your memory budget for the relay by the reported
-   per-connection heap to get a memory-bound connection ceiling.
+   per-connection memory to get a memory-bound connection ceiling, and the
+   open-file limit by the reported descriptors to get a descriptor-bound one.
+   Leave room in the memory budget for kernel socket memory, which the tool
+   does not count.
 3. Run `make bench` for throughput and setup rate, and for data-heavy traffic
    size by throughput rather than connection count.
 4. Bring the real mode up, drive representative traffic, and watch the admin
@@ -71,16 +80,18 @@ buffered path, not Linux `splice`** — purely to show the shape of the output:
 BenchmarkRelayThroughput-16    922.70 MB/s    1 B/op    0 allocs/op
 
 sluice-capacity -conns 3000
-per connection (heap): ~38969 bytes
+per connection (heap):    ~39035 bytes
+per connection (stacks):  ~32801 bytes
+per connection (memory):  ~71836 bytes
 ```
 
-Read those two numbers together with their caveats:
+Read those numbers together with their caveats:
 
-- The ~39KB per connection is the **buffered path on Windows**: two 16KiB
-  pooled buffers plus goroutine stacks and bookkeeping, and both ends of every
-  connection living in one process. On Linux the `splice` path holds no buffer,
-  and in a real deployment the two ends are separate hosts, so the per-host
-  figure is markedly lower. Measure on your Linux target; do not carry this
+- The ~72KB per connection is the **buffered path on Windows**: two 16KiB
+  pooled buffers and bookkeeping on the heap, plus about 32KB of goroutine
+  stacks, and both ends of every connection living in one process. On Linux
+  the `splice` path holds no buffer, and in a real deployment the two ends are separate hosts, so the per-host
+  figure is lower. Measure on your Linux target; do not carry this
   number over.
 - The ~920 MB/s is a single loopback connection on a laptop, bounded by that,
   not by sluice. A tuned server with many connections across cores reaches far
