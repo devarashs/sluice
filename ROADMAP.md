@@ -150,7 +150,7 @@ beside the code it applies to.
       sandbox, and a tuning guide covering descriptors and the kernel settings
       that matter. A test loads and validates every example config so they
       cannot drift from the code.
-- [ ] S15 Tag v0.1.0.
+- [x] S15 Tag v0.1.0.
 
 ## Backlog
 

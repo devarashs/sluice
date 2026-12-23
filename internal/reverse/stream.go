@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -32,6 +33,8 @@ const (
 	muxHeaderSize       = 12
 	muxTypeData         = 0
 	muxTypeWindowUpdate = 1
+	muxFlagSYN          = 1 << 0
+	muxFlagACK          = 1 << 1
 	muxFlagFIN          = 1 << 2
 	muxFlagRST          = 1 << 3
 )
@@ -46,20 +49,113 @@ func muxFrame(flags uint16, id uint32) []byte {
 
 // muxConn is the connection under a yamux session. It lets frames of our own
 // go out between the library's, which writes each header and each body with
-// one call.
+// one call, and follows what each end has said about every stream, which the
+// library does not reveal.
 type muxConn struct {
 	net.Conn
 
 	writing sync.Mutex // held while writing to Conn
 	body    int        // bytes of the current frame's body still to come
 
-	mu       sync.Mutex // guards the fields below, never held while writing
-	queue    []byte     // frames waiting for a frame boundary
-	finished map[uint32]struct{}
+	header  [muxHeaderSize]byte // the frame header being read, by the one reader
+	filled  int                 // how much of it has been
+	arrived int                 // bytes of the body after it still to be read
+
+	mu      sync.Mutex // guards the fields below, never held while writing
+	queue   []byte     // frames waiting for a frame boundary
+	streams map[uint32]*muxStream
+}
+
+// muxStream is what has been said about one stream, from the SYN that opens it
+// until this end is done with it.
+type muxStream struct {
+	acknowledged bool // by this end
+	peerFinished bool // the peer has sent its FIN
+	finished     bool // this end has sent a FIN of its own
+	repeated     bool // and has held back the library's
 }
 
 func newMuxConn(conn net.Conn) *muxConn {
-	return &muxConn{Conn: conn, finished: make(map[uint32]struct{})}
+	return &muxConn{Conn: conn, streams: make(map[uint32]*muxStream)}
+}
+
+func (c *muxConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	for rest := p[:n]; len(rest) > 0; {
+		if c.arrived > 0 {
+			skip := min(c.arrived, len(rest))
+			c.arrived -= skip
+			rest = rest[skip:]
+			continue
+		}
+		copied := copy(c.header[c.filled:], rest)
+		c.filled += copied
+		rest = rest[copied:]
+		if c.filled < muxHeaderSize {
+			break
+		}
+		c.filled = 0
+		c.received(c.header[:])
+		if c.header[1] == muxTypeData {
+			c.arrived = int(binary.BigEndian.Uint32(c.header[8:]))
+		}
+	}
+	return n, err
+}
+
+// received notes a frame header from the peer.
+func (c *muxConn) received(header []byte) {
+	flags := binary.BigEndian.Uint16(header[2:])
+	if header[1] > muxTypeWindowUpdate || flags == 0 {
+		return
+	}
+	id := binary.BigEndian.Uint32(header[4:])
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if flags&muxFlagSYN != 0 {
+		c.streams[id] = &muxStream{}
+	}
+	if stream := c.streams[id]; stream != nil && flags&muxFlagFIN != 0 {
+		stream.peerFinished = true
+	}
+}
+
+// sending notes a frame header from the library and reports whether to send it.
+//
+// Not to be sent is the library's FIN for a stream this end has already
+// finished: a second one is a protocol error that costs the peer the session.
+func (c *muxConn) sending(header []byte) bool {
+	flags := binary.BigEndian.Uint16(header[2:])
+	if header[1] > muxTypeWindowUpdate || flags == 0 {
+		return true
+	}
+	id := binary.BigEndian.Uint32(header[4:])
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if flags&muxFlagSYN != 0 {
+		c.streams[id] = &muxStream{}
+	}
+	stream := c.streams[id]
+	switch {
+	case stream == nil:
+	case flags&muxFlagRST != 0:
+		delete(c.streams, id)
+	case flags&muxFlagACK != 0:
+		stream.acknowledged = true
+	case flags == muxFlagFIN && stream.finished:
+		stream.repeated = true
+		return false
+	}
+	return true
+}
+
+// note applies f to what is known about a stream, if it is still followed.
+func (c *muxConn) note(id uint32, f func(*muxStream)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if stream := c.streams[id]; stream != nil {
+		f(stream)
+	}
 }
 
 func (c *muxConn) Write(p []byte) (int, error) {
@@ -81,7 +177,7 @@ func (c *muxConn) Write(p []byte) (int, error) {
 	if err := c.flushLocked(); err != nil {
 		return 0, err
 	}
-	if c.repeatsFIN(p) {
+	if !c.sending(p) {
 		return len(p), nil
 	}
 	n, err := c.Conn.Write(p)
@@ -91,35 +187,25 @@ func (c *muxConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// repeatsFIN reports whether header is the library ending a stream this end has
-// already finished. A second FIN is a protocol error that costs the peer the
-// whole session.
-func (c *muxConn) repeatsFIN(header []byte) bool {
-	if header[1] != muxTypeWindowUpdate || binary.BigEndian.Uint16(header[2:]) != muxFlagFIN {
-		return false
-	}
-	id := binary.BigEndian.Uint32(header[4:])
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, repeats := c.finished[id]
-	delete(c.finished, id)
-	return repeats
-}
-
-// forget drops the record of a finished stream for which the library had no FIN
-// to send, because the peer had reset it. If the FIN is merely late, it is
-// given time to come.
+// forget stops following a stream that the library has closed. If the
+// library's FIN still has to be held back, because the connection is stuck, it
+// is given time to come.
 func (c *muxConn) forget(id uint32) {
 	c.mu.Lock()
-	_, pending := c.finished[id]
-	c.mu.Unlock()
-	if pending {
-		time.AfterFunc(2*sessionWriteTimeout, func() {
-			c.mu.Lock()
-			delete(c.finished, id)
-			c.mu.Unlock()
-		})
+	defer c.mu.Unlock()
+	stream := c.streams[id]
+	if stream == nil {
+		return
 	}
+	if !stream.finished || stream.repeated {
+		delete(c.streams, id)
+		return
+	}
+	time.AfterFunc(2*sessionWriteTimeout, func() {
+		c.mu.Lock()
+		delete(c.streams, id)
+		c.mu.Unlock()
+	})
 }
 
 // flushLocked writes the queue if the last frame is complete. If it is not, the
@@ -218,6 +304,14 @@ func (t *tunnel) accept() (*tunnelStream, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The library does not acknowledge a stream whose FIN arrived first. The
+	// peer counts it as still opening until it ends, and can open no more once
+	// AcceptBacklog of them do.
+	acknowledged := true
+	t.conn.note(stream.StreamID(), func(s *muxStream) { acknowledged, s.acknowledged = s.acknowledged, true })
+	if !acknowledged {
+		t.conn.send(muxFlagACK, stream.StreamID())
+	}
 	return &tunnelStream{Stream: stream, tunnel: t}, nil
 }
 
@@ -239,6 +333,7 @@ func (s *tunnelStream) relay(ctx context.Context, local net.Conn, fromStream boo
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream := &relayedStream{tunnelStream: s, sessionEnded: cancel}
+	local = &localConn{Conn: local}
 	if fromStream {
 		return relay.Pipe(ctx, stream, local, opts)
 	}
@@ -251,6 +346,62 @@ func (s *tunnelStream) relay(ctx context.Context, local net.Conn, fromStream boo
 type relayedStream struct {
 	*tunnelStream
 	sessionEnded func()
+	wrote        atomic.Bool
+}
+
+func (s *relayedStream) Write(p []byte) (int, error) {
+	s.wrote.Store(true)
+	return s.Stream.Write(p)
+}
+
+// Abort resets the stream, so that the peer does not take what it has for all
+// there was.
+func (s *relayedStream) Abort() {
+	_ = s.SetDeadline(time.Now())
+	afterDelivery(s.wrote.Load(), s.reset)
+}
+
+// localConn is the connection at this end of the tunnel, to a user or a target.
+type localConn struct {
+	net.Conn
+	wrote atomic.Bool
+}
+
+func (c *localConn) Write(p []byte) (int, error) {
+	c.wrote.Store(true)
+	return c.Conn.Write(p)
+}
+
+func (c *localConn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+// Abort resets the connection, for the same reason as relayedStream.Abort.
+func (c *localConn) Abort() {
+	_ = c.SetDeadline(time.Now())
+	afterDelivery(c.wrote.Load(), func() {
+		if tcp, ok := c.Conn.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0)
+		}
+		c.Conn.Close()
+	})
+}
+
+// deliveryGrace is how long a reset is held back behind data.
+const deliveryGrace = time.Second
+
+// afterDelivery runs reset, but if anything was written it first leaves that
+// some time to reach its reader. A reset overtakes data, and some servers send
+// a complete reply and then reset because they did not read all of the request.
+func afterDelivery(wrote bool, reset func()) {
+	if wrote {
+		time.AfterFunc(deliveryGrace, reset)
+		return
+	}
+	reset()
 }
 
 func (s *relayedStream) Read(p []byte) (int, error) {
@@ -258,7 +409,9 @@ func (s *relayedStream) Read(p []byte) (int, error) {
 	if err != io.EOF {
 		return n, err
 	}
-	if s.tunnel.IsClosed() {
+	peerFinished := false
+	s.tunnel.conn.note(s.StreamID(), func(m *muxStream) { peerFinished = m.peerFinished })
+	if !peerFinished && s.tunnel.IsClosed() {
 		return n, yamux.ErrSessionShutdown
 	}
 	s.mu.Lock()
@@ -279,9 +432,7 @@ func (s *tunnelStream) CloseWrite() error {
 		return nil
 	}
 	s.finished = true
-	s.tunnel.conn.mu.Lock()
-	s.tunnel.conn.finished[s.StreamID()] = struct{}{}
-	s.tunnel.conn.mu.Unlock()
+	s.tunnel.conn.note(s.StreamID(), func(m *muxStream) { m.finished = true })
 	s.tunnel.conn.send(muxFlagFIN, s.StreamID())
 	return nil
 }

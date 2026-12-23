@@ -179,6 +179,12 @@ connection's throughput cannot exceed the window divided by the round-trip
 time, and a slow reader can make that end hold up to a full window in memory,
 so budget for `maxConnections` times `streamWindow` in the worst case.
 
+A connection keeps its TCP behaviour through the tunnel: either side can end its
+half and still receive the rest, and a connection that breaks off is reset at
+the other end rather than closed as if it were complete. This needs the server
+and the client both newer than v0.1.0, which closes the whole connection as soon
+as one side is done.
+
 Two optional server settings bound what the tunnel port spends on peers that
 have not presented the token yet; `maxClients` counts only clients that have.
 
@@ -230,14 +236,17 @@ silently disable a limit. See the files in [`examples/`](examples) for every
 field.
 
 **Deployment.** A templated systemd unit is in
-[`examples/sluice@.service`](examples/sluice@.service), and tuning for high
-connection counts — file-descriptor limits and the kernel settings that matter
+[`examples/sluice@.service`](examples/sluice@.service); setting it up, running
+several instances, and moving from the v0.1.0 unit are in
+[`docs/systemd.md`](docs/systemd.md). Under the unit, give `certFile` and
+`keyFile` as plain file names: services cannot write to `/etc/sluice`. Tuning
+for high connection counts — file-descriptor limits and the kernel settings that matter
 — is in [`docs/tuning.md`](docs/tuning.md).
 
 **Capacity.** How many connections a host can hold depends on the host, so
 sluice ships the harness to measure it rather than a headline number:
-`make bench` for throughput and setup rate, `make capacity` for heap per
-connection. The method and how to size from it are in
+`make bench` for throughput and setup rate, `make capacity` for memory
+and descriptors per connection. The method and how to size from it are in
 [`docs/capacity.md`](docs/capacity.md).
 
 ## Status

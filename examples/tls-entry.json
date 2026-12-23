@@ -8,6 +8,6 @@
   "idleTimeout": "10m",
   "limits": { "maxConnections": 200000 },
 
-  "admin": { "listenAddr": "127.0.0.1:9800" },
+  "admin": { "listenAddr": "127.0.0.1:9801" },
   "log": { "level": "info", "format": "text" }
 }

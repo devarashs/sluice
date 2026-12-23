@@ -4,6 +4,7 @@
 package process
 
 import (
+	"context"
 	"log/slog"
 	"math"
 	"runtime/debug"
@@ -28,9 +29,16 @@ type Config struct {
 // written as bytes. Below this the collector would run almost continuously.
 const MinimumMemoryLimit = 16 * config.MiB
 
-// LowFileLimit is the open-file soft limit below which Apply warns. One
-// relayed connection costs two descriptors, so 65536 is roughly 32k
-// connections, far under what this process is built for.
+// DescriptorsPerForward is what one connection through `sluice forward` costs
+// on Linux: a socket on each side, plus the two ends of a splice pipe for each
+// direction. The standard library takes the pipe before it waits for data, so
+// an idle connection holds all six. The TLS modes hold two and each end of a
+// reverse tunnel one; docs/tuning.md has the table, and a Linux test in
+// internal/cli counts them in running processes.
+const DescriptorsPerForward = 6
+
+// LowFileLimit is the open-file soft limit below which Apply warns. 65536 is
+// roughly 10k forwarded connections, far under what this process is built for.
 const LowFileLimit = 65536
 
 // Validate rejects settings that cannot be applied safely. prefix is the JSON
@@ -80,15 +88,7 @@ func Apply(cfg Config, logger *slog.Logger) Report {
 	var report Report
 
 	report.FileLimit = readFileLimit()
-	switch {
-	case !report.FileLimit.Supported:
-		logger.Debug("open-file limit is not adjustable on this platform")
-	case report.FileLimit.Soft < LowFileLimit:
-		logger.Warn("open-file limit is low; each relayed connection needs two descriptors. Raise it with systemd LimitNOFILE or ulimit -n",
-			"soft", report.FileLimit.Soft, "hard", report.FileLimit.Hard)
-	default:
-		logger.Info("open-file limit", "soft", report.FileLimit.Soft, "hard", report.FileLimit.Hard)
-	}
+	logFileLimit(report.FileLimit, logger)
 
 	if cfg.MemoryLimit > 0 {
 		debug.SetMemoryLimit(cfg.MemoryLimit.Bytes())
@@ -103,6 +103,21 @@ func Apply(cfg Config, logger *slog.Logger) Report {
 
 	logger.Info("go runtime", "memoryLimit", describeMemoryLimit(report.MemoryLimit), "gcPercent", report.GCPercent)
 	return report
+}
+
+// logFileLimit states the open-file limit and how many forwarded connections it
+// has room for, the mode that needs the most descriptors for each one.
+func logFileLimit(limit FileLimit, logger *slog.Logger) {
+	if !limit.Supported {
+		logger.Debug("open-file limit is not adjustable on this platform")
+		return
+	}
+	level, message := slog.LevelInfo, "open-file limit"
+	if limit.Soft < LowFileLimit {
+		level, message = slog.LevelWarn, "open-file limit is low; raise it with systemd LimitNOFILE or ulimit -n"
+	}
+	logger.Log(context.Background(), level, message,
+		"soft", limit.Soft, "hard", limit.Hard, "maxForwardConnections", limit.Soft/DescriptorsPerForward)
 }
 
 // readGCPercent returns the GOGC value in force. The runtime offers no
