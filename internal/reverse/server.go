@@ -393,6 +393,7 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingC
 	s.runSession(ctx, session, listeners, self)
 
 	s.clients.Add(-1)
+	session.flush()
 	session.Close()
 	conn.Close()
 	s.deps.Logger.Info("client disconnected", "client", clientAddr)
@@ -450,7 +451,8 @@ func (s *Server) bindAll(ctx context.Context, bindings []Binding, wants []*want,
 }
 
 // runSession serves every bound public listener, opening a stream to the
-// client for each user connection, until the session closes or ctx ends.
+// client for each user connection, until the session closes, the client
+// starts to shut down, or ctx ends.
 func (s *Server) runSession(ctx context.Context, session *tunnel, listeners []boundListener, self *tenant) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -475,7 +477,7 @@ func (s *Server) runSession(ctx context.Context, session *tunnel, listeners []bo
 		loops.Add(1)
 		go func(bl boundListener) {
 			defer loops.Done()
-			handler := s.streamHandler(session, self, bl.id)
+			handler := s.streamHandler(session, self, bl.id, cancel)
 			// A public listener's Serve returns when sessionCtx ends.
 			_ = bl.listener.Serve(sessionCtx, handler)
 		}(bl)
@@ -484,8 +486,9 @@ func (s *Server) runSession(ctx context.Context, session *tunnel, listeners []bo
 }
 
 // streamHandler returns the per-user-connection handler for one binding: open
-// a stream, tag it with the binding id, and relay.
-func (s *Server) streamHandler(session *tunnel, self *tenant, bindingID uint16) listen.Handler {
+// a stream, tag it with the binding id, and relay. It calls stopAccepting when
+// the client takes no more connections.
+func (s *Server) streamHandler(session *tunnel, self *tenant, bindingID uint16, stopAccepting func()) listen.Handler {
 	return func(ctx context.Context, user net.Conn) {
 		// ctx ends once the drain timeout has passed, for every connection of
 		// the session at about the same time. If the client is stuck, only
@@ -497,6 +500,11 @@ func (s *Server) streamHandler(session *tunnel, self *tenant, bindingID uint16) 
 		})
 		defer stop()
 		stream, err := session.open()
+		if errors.Is(err, yamux.ErrRemoteGoAway) {
+			// The client is shutting down. Give up its addresses and let what
+			// is in flight finish.
+			stopAccepting()
+		}
 		if err != nil {
 			// The session is gone; count it like an unreachable next hop and
 			// let the session teardown proceed.

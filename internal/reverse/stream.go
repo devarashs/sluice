@@ -2,6 +2,7 @@ package reverse
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -171,6 +172,35 @@ func newTunnel(conn net.Conn, cfg *yamux.Config, start func(io.ReadWriteCloser, 
 		cancel()
 	}()
 	return &tunnel{Session: session, conn: mux, ended: ended}, nil
+}
+
+// flushTimeout bounds how long a session that is done waits for its peer to
+// have received everything.
+const flushTimeout = 2 * time.Second
+
+// flush waits until the peer has received all that was sent. Closing the
+// connection while the peer's window updates are still coming in would make
+// the kernel reset it, and the peer would lose what it had not read yet.
+func (t *tunnel) flush() {
+	received := make(chan struct{})
+	go func() {
+		_, _ = t.Ping() // answered in order, or fails with the session
+		close(received)
+	}()
+	select {
+	case <-received:
+	case <-time.After(flushTimeout):
+	}
+}
+
+// abort ends the session without a goodbye, which a stuck peer could delay.
+func (t *tunnel) abort() {
+	conn := t.conn.Conn
+	if wrapped, ok := conn.(*tls.Conn); ok {
+		conn = wrapped.NetConn()
+	}
+	conn.Close()
+	t.Session.Close()
 }
 
 // open is OpenStream with a tunnelStream.

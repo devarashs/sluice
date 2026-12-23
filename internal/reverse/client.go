@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -155,6 +156,13 @@ type Client struct {
 	streams *limits.Concurrency
 	atCap   *logging.Throttle
 
+	// relays is the context of every tunnelled connection. It outlives the one
+	// given to Serve, so that connections can finish during the drain, and ends
+	// with cutRelays. handlers counts the goroutines carrying them.
+	relays    context.Context
+	cutRelays context.CancelFunc
+	handlers  sync.WaitGroup
+
 	accepted atomic.Uint64 // streams accepted from the server over the client's life
 	active   atomic.Int64  // tunnelled connections in flight
 }
@@ -181,6 +189,7 @@ func NewClient(cfg *ClientConfig, deps app.Deps) (*Client, error) {
 		streams:     limits.NewConcurrency(cfg.Limits.MaxConnections),
 		atCap:       logging.NewThrottle(time.Second),
 	}
+	c.relays, c.cutRelays = context.WithCancel(context.Background())
 	c.metrics = metrics.NewConnections(deps.Registry, ClientMode, metrics.ConnectionSources{
 		Accepted:       func() uint64 { return c.accepted.Load() },
 		Active:         func() int { return int(c.active.Load()) },
@@ -206,8 +215,14 @@ func clientTLSConfig(cfg *ClientConfig, logger *slog.Logger) (*tls.Config, error
 }
 
 // Serve connects, serves streams, and reconnects with backoff until ctx ends.
+// It then drains: no new connections are taken, and those in flight may finish
+// for the drain timeout.
 func (c *Client) Serve(ctx context.Context) error {
 	c.deps.Logger.Info("reverse client", "server", c.cfg.ServerAddr, "bindings", len(c.cfg.Bindings))
+	defer func() {
+		c.cutRelays()
+		c.handlers.Wait()
+	}()
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -236,6 +251,9 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	}
 	conn := tls.Client(raw, c.tlsConfig)
 	_ = raw.SetDeadline(time.Now().Add(c.cfg.DialTimeout.Duration()))
+	// Until there is a session there is nothing to drain.
+	keep := context.AfterFunc(ctx, func() { raw.Close() })
+	defer keep()
 	if err := conn.HandshakeContext(dialCtx); err != nil {
 		conn.Close()
 		return fmt.Errorf("tls handshake: %w", err)
@@ -266,6 +284,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		return fmt.Errorf("start session: %w", err)
 	}
 	defer session.Close()
+	keep()
 
 	c.deps.Ready.Set(nil)
 	started := time.Now()
@@ -292,27 +311,80 @@ func (c *Client) reportBindings(results []BindResult) int {
 	return bound
 }
 
-// serveStreams accepts streams until the session ends or ctx is cancelled.
+// serveStreams accepts streams until the session ends, or until ctx does and
+// the connections in flight have drained.
 func (c *Client) serveStreams(ctx context.Context, session *tunnel) error {
-	defer context.AfterFunc(ctx, func() { session.Close() })()
+	ended := make(chan error, 1)
+	go func() { ended <- c.acceptStreams(session) }()
+	select {
+	case err := <-ended:
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("accept stream: %w", err)
+	case <-ctx.Done():
+		c.drain(session)
+		session.Close()
+		<-ended
+		return nil
+	}
+}
+
+// drain tells the server to send no more connections and waits for those in
+// flight, up to the drain timeout.
+//
+// In protocol v1 the server notices only when it next tries to pass a user on.
+// It closes that user's connection and then gives up the public addresses.
+func (c *Client) drain(session *tunnel) {
+	timeout := time.NewTimer(c.cfg.Listener.DrainTimeout.Duration())
+	defer timeout.Stop()
+	go session.GoAway() // may have to wait for a stuck connection
+
+	poll := time.NewTicker(20 * time.Millisecond)
+	defer poll.Stop()
+	for flushed := false; ; {
+		if c.streams.Held() > 0 {
+			flushed = false
+		} else if flushed {
+			return
+		} else {
+			// Whatever the server sent before it learned of the shutdown has
+			// arrived once this returns, so look again.
+			session.flush()
+			flushed = true
+			continue
+		}
+		select {
+		case <-poll.C:
+		case <-timeout.C:
+			c.deps.Logger.Warn("drain timeout reached; closing connections still in flight", "active", c.active.Load())
+			c.cutRelays()
+			session.abort()
+			return
+		}
+	}
+}
+
+// acceptStreams hands every stream to a goroutine until the session ends, and
+// returns why it did.
+func (c *Client) acceptStreams(session *tunnel) error {
 	for {
 		stream, err := session.accept()
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("accept stream: %w", err)
+			return err
 		}
-		// Refuse rather than wait: a stream left unaccepted would make the
-		// server give up on the whole session.
+		// Refuse rather than wait, which would hold up every other connection
+		// of the session.
 		if !c.streams.TryAcquire() {
 			c.atCap.Log(c.deps.Logger, slog.LevelWarn, "connection refused: at limits.maxConnections", "maxConnections", c.streams.Limit())
 			stream.reset()
 			continue
 		}
+		c.handlers.Add(1)
 		go func() {
+			defer c.handlers.Done()
 			defer c.streams.Release()
-			c.handleStream(ctx, stream)
+			c.handleStream(c.relays, stream)
 		}()
 	}
 }
