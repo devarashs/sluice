@@ -7,13 +7,17 @@
 #
 #   sudo install -Dm644 sluice@.service /etc/systemd/system/sluice@.service
 #   sudo mkdir -p /etc/sluice
-#   # put your config at /etc/sluice/<name>.json, e.g. /etc/sluice/edge.json
+#   # put your config at /etc/sluice/<name>.json, e.g. /etc/sluice/edge.json;
+#   # it may hold a token, and only root needs to read it:
+#   sudo install -m600 edge.json /etc/sluice/edge.json
 #   # tell the unit which subcommand that config is for:
 #   echo 'SLUICE_CMD=reverse server' | sudo tee /etc/sluice/edge.cmd
 #   sudo systemctl enable --now sluice@edge
 #
 # For a forward config at /etc/sluice/edge.json the .cmd file would hold
-# SLUICE_CMD=forward, and so on. Run several at once with several instances.
+# SLUICE_CMD=forward, and so on. Run several at once with several instances,
+# each with its own admin.listenAddr. docs/systemd.md covers certificates,
+# several instances, and moving from the unit shipped with v0.1.0.
 
 [Unit]
 Description=sluice %i
@@ -25,8 +29,18 @@ Wants=network-online.target
 Type=simple
 EnvironmentFile=/etc/sluice/%i.cmd
 # $SLUICE_CMD is intentionally unquoted so "reverse server" splits into two
-# arguments.
-ExecStart=/usr/local/bin/sluice $SLUICE_CMD -config /etc/sluice/%i.json
+# arguments. The config is read through a credential: systemd reads the file as
+# root and hands this instance a private copy, so the file under /etc/sluice
+# does not have to be readable by the service user. Needs systemd 247 or newer.
+LoadCredential=config.json:/etc/sluice/%i.json
+ExecStart=/usr/local/bin/sluice $SLUICE_CMD -config ${CREDENTIALS_DIRECTORY}/config.json
+
+# The receiver and reverse server generate a certificate on first start. Each
+# instance gets a private directory for it, /var/lib/sluice/<name>, and runs
+# there, so a relative certFile or keyFile in the config lands in it.
+StateDirectory=sluice/%i
+StateDirectoryMode=0700
+WorkingDirectory=%S/sluice/%i
 
 # Run as an unprivileged, sandboxed, per-instance user. Binding ports below
 # 1024 needs the capability below; everything else is locked down.
@@ -37,9 +51,6 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# The receiver and reverse server generate a certificate on first start, so
-# the directory holding configs and certs must be writable.
-ReadWritePaths=/etc/sluice
 
 # The number that caps how many connections one instance can hold: each
 # relayed connection costs two descriptors. Keep it at or above twice the
