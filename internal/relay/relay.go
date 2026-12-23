@@ -25,6 +25,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -352,9 +353,12 @@ func closeWrite(conn net.Conn) {
 	}
 }
 
+// isTimeout reports whether err is an expired deadline, which in a relay means a
+// poke. ETIMEDOUT also calls itself a timeout, but it is the kernel giving up on
+// a peer that no longer answers, and the connection is lost.
 func isTimeout(err error) bool {
 	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+	return errors.As(err, &netErr) && netErr.Timeout() && !errors.Is(err, syscall.ETIMEDOUT)
 }
 
 // countingWriter publishes every write as it happens, which is what lets the
