@@ -333,8 +333,8 @@ func (c *Client) serveStreams(ctx context.Context, session *tunnel) error {
 // drain tells the server to send no more connections and waits for those in
 // flight, up to the drain timeout.
 //
-// In protocol v1 the server notices only when it next tries to pass a user on.
-// It closes that user's connection and then gives up the public addresses.
+// The server gives up the public addresses as soon as it is told. Users it has
+// accepted but not passed on by then lose their connection.
 func (c *Client) drain(session *tunnel) {
 	timeout := time.NewTimer(c.cfg.Listener.DrainTimeout.Duration())
 	defer timeout.Stop()

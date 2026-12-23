@@ -48,7 +48,7 @@ func TestReverseClientFinishesTransfersOnShutdown(t *testing.T) {
 	public := freeAddr(t)
 	deps := newDeps(nil)
 	cfg := clientConfig(t, server.Addr().String(), token, filepath.Join(dir, "server.crt"),
-		[]ClientBinding{{PublicAddr: public, TargetAddr: slowDownload(t, size, 800*time.Millisecond)}})
+		[]ClientBinding{{PublicAddr: public, TargetAddr: slowDownload(t, size, 2*time.Second)}})
 	cfg.Listener.DrainTimeout = config.Duration(20 * time.Second)
 	stopClient := startClient(t, cfg, deps)
 	waitReady(t, deps)
@@ -67,15 +67,8 @@ func TestReverseClientFinishesTransfersOnShutdown(t *testing.T) {
 	go func() { stopClient(); close(stopped) }()
 	time.Sleep(100 * time.Millisecond)
 
-	// The next user is turned away, and with that the server learns that the
-	// client is leaving and gives up its address.
-	if late, err := net.Dial("tcp", public); err == nil {
-		late.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if n, err := late.Read(make([]byte, 1)); n > 0 || isTimeoutErr(err) {
-			t.Errorf("a user arriving during the drain: read %d, %v; want it closed", n, err)
-		}
-		late.Close()
-	}
+	// The server gives up the address without waiting for another user, so a
+	// replacement client can have it, along with others, during the drain.
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		server.bindings.mu.Lock()
 		held := len(server.bindings.byPort)
@@ -87,6 +80,23 @@ func TestReverseClientFinishesTransfersOnShutdown(t *testing.T) {
 			t.Error("the server still holds the address for a client that is leaving")
 			break
 		}
+	}
+
+	extra := freeAddr(t)
+	target := taggedEchoServer(t, "new:")
+	newDeps := newDeps(nil)
+	defer startClient(t, clientConfig(t, server.Addr().String(), token, filepath.Join(dir, "server.crt"),
+		[]ClientBinding{{PublicAddr: public, TargetAddr: target}, {PublicAddr: extra, TargetAddr: target}}), newDeps)()
+	waitReady(t, newDeps)
+	for _, addr := range []string{public, extra} {
+		if got := roundTrip(t, addr, "x"); got != "new:x" {
+			t.Errorf("%s answered %q, want the replacement client", addr, got)
+		}
+	}
+	select {
+	case <-stopped:
+		t.Error("the old client stopped before its transfer was done")
+	default:
 	}
 
 	rest, err := io.ReadAll(user)
