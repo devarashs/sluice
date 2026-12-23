@@ -1,10 +1,10 @@
-// Command sluice-capacity measures how much memory one idle forwarded
-// connection costs on the host it runs on, so an operator can turn a memory
+// Command sluice-capacity measures how much Go memory and how many file
+// descriptors one idle forwarded connection costs on the host it runs on, so an operator can turn a memory
 // budget into a connection ceiling.
 //
 // It stands up a forward in-process to a local accept-and-hold server, opens
 // -conns connections through it, waits for them to settle, and reports the
-// heap growth per connection. It is a development and sizing tool; it is not
+// growth per connection. It is a development and sizing tool; it is not
 // built into the sluice binary or shipped in releases.
 //
 // Usage:
@@ -48,15 +48,60 @@ func main() {
 
 func run(conns int, settle time.Duration) error {
 	fmt.Println(version.String())
-
-	target := startHoldServer()
-	forwardAddr, err := startForward(target)
+	fmt.Printf("opening %d connections through the forwarder, then settling for %v...\n", conns, settle)
+	c, err := measure(conns, settle)
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("opening %d connections through the forwarder...\n", conns)
-	baseline := heapInUse()
+	fmt.Println("---")
+	fmt.Printf("connections held:         %d\n", conns)
+	fmt.Printf("heap growth:              %s\n", config.ByteSize(c.heap))
+	fmt.Printf("goroutine stack growth:   %s\n", config.ByteSize(c.stacks))
+	fmt.Printf("per connection (heap):    ~%.0f bytes\n", c.perConnection(c.heap))
+	fmt.Printf("per connection (stacks):  ~%.0f bytes\n", c.perConnection(c.stacks))
+	fmt.Printf("per connection (memory):  ~%.0f bytes\n", c.perConnection(c.heap+c.stacks))
+	if c.descriptors >= 0 {
+		fmt.Printf("per connection (files):   ~%.1f descriptors\n", c.perConnection(c.descriptors))
+	} else {
+		fmt.Println("per connection (files):   not available on this platform")
+	}
+	fmt.Println("---")
+	fmt.Printf("A host with B bytes for the relay's Go memory can hold roughly B / %.0f connections,\n", c.perConnection(c.heap+c.stacks))
+	fmt.Println("if its descriptor limit allows. Memory includes this tool's own end of every")
+	fmt.Println("connection, so it reads slightly high; descriptors are the forwarder's alone.")
+	fmt.Println("Kernel memory for sockets and pipes is extra; see docs/tuning.md.")
+	return nil
+}
+
+// cost is what a number of idle connections added to the process.
+type cost struct {
+	conns  int
+	heap   int64
+	stacks int64
+	// descriptors counts the forwarder's descriptors, without this tool's own
+	// two sockets per connection. Negative where they cannot be counted.
+	descriptors int64
+}
+
+func (c cost) perConnection(total int64) float64 {
+	return float64(total) / float64(c.conns)
+}
+
+// measure opens conns connections through an in-process forwarder and reports
+// what they cost once settled.
+func measure(conns int, settle time.Duration) (cost, error) {
+	if conns < 1 {
+		return cost{}, fmt.Errorf("-conns must be at least 1, got %d", conns)
+	}
+	target := startHoldServer()
+	forwardAddr, err := startForward(target)
+	if err != nil {
+		return cost{}, err
+	}
+
+	heapBefore, stacksBefore := memoryInUse()
+	descriptorsBefore := openDescriptors()
 
 	held := make([]net.Conn, 0, conns)
 	defer func() {
@@ -67,37 +112,23 @@ func run(conns int, settle time.Duration) error {
 	for i := 0; i < conns; i++ {
 		c, err := net.Dial("tcp", forwardAddr)
 		if err != nil {
-			return fmt.Errorf("after %d connections: %w (raise ulimit -n, or lower -conns)", i, err)
-		}
-		// One byte each way so the relay is fully established in both
-		// directions, then leave the connection idle and open.
-		if _, err := c.Write([]byte{'x'}); err != nil {
-			return fmt.Errorf("write on connection %d: %w", i, err)
+			return cost{}, fmt.Errorf("after %d connections: %w (raise ulimit -n, or lower -conns)", i, err)
 		}
 		held = append(held, c)
+		// One byte so the relay is fully established, then leave the
+		// connection idle and open.
+		if _, err := c.Write([]byte{'x'}); err != nil {
+			return cost{}, fmt.Errorf("write on connection %d: %w", i, err)
+		}
 	}
-
-	fmt.Printf("settling for %v...\n", settle)
 	time.Sleep(settle)
 
-	runtime.GC()
-	used := heapInUse()
-	growth := used - baseline
-	perConn := float64(growth) / float64(conns)
-
-	fmt.Println("---")
-	fmt.Printf("connections held:      %d\n", conns)
-	fmt.Printf("heap in use baseline:  %s\n", config.ByteSize(baseline))
-	fmt.Printf("heap in use now:       %s\n", config.ByteSize(used))
-	fmt.Printf("heap growth:           %s\n", config.ByteSize(growth))
-	fmt.Printf("per connection (heap): ~%.0f bytes\n", perConn)
-	fmt.Println("---")
-	fmt.Printf("A host with a heap budget of B bytes for the relay can hold roughly B / %.0f connections.\n", perConn)
-	fmt.Println("Note: this counts the forwarder's own heap, both ends of every")
-	fmt.Println("connection running in this one process. On a real deployment the")
-	fmt.Println("two ends are separate hosts, so per-host cost is lower. Kernel")
-	fmt.Println("socket memory is separate again; see docs/tuning.md.")
-	return nil
+	heap, stacks := memoryInUse()
+	result := cost{conns: conns, heap: heap - heapBefore, stacks: stacks - stacksBefore, descriptors: -1}
+	if descriptorsBefore >= 0 {
+		result.descriptors = openDescriptors() - descriptorsBefore - 2*int64(conns)
+	}
+	return result, nil
 }
 
 // startHoldServer accepts connections and holds them open without reading, so
@@ -145,8 +176,22 @@ func startForward(target string) (string, error) {
 	return f.Addr().String(), nil
 }
 
-func heapInUse() int64 {
+// memoryInUse returns the heap and goroutine-stack bytes in use after a
+// collection. Stacks are counted apart from the heap by the runtime, and with
+// several goroutines per connection they are a large share of the cost.
+func memoryInUse() (heap, stacks int64) {
+	runtime.GC()
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	return int64(m.HeapInuse)
+	return int64(m.HeapInuse), int64(m.StackInuse)
+}
+
+// openDescriptors counts this process's open files, or returns -1 on a
+// platform without /proc.
+func openDescriptors() int64 {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return -1
+	}
+	return int64(len(entries))
 }
