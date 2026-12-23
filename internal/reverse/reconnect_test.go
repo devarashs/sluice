@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"log/slog"
 	"net"
 	"path/filepath"
 	"slices"
@@ -14,25 +15,62 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devarashs/sluice/internal/app"
 	"github.com/devarashs/sluice/internal/config"
 	"github.com/devarashs/sluice/internal/listen"
 )
 
+// lockedBuffer collects logs that may be read while they are written.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// logTo returns deps whose log goes to b, at debug level.
+func logTo(b *lockedBuffer) app.Deps {
+	deps := newDeps(nil)
+	deps.Logger = slog.New(slog.NewTextHandler(b, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	return deps
+}
+
 // TestOverlappingReconnectsGetEveryAddress lets a client lose its network and
 // come back while the server still holds the old session. A dialTimeout below
 // the liveness timeout makes it give up on attempts that are still waiting, so
-// several of its attempts are in progress at once.
+// several of its attempts are in progress at once. The timeouts leave room for a
+// handshake on a busy machine: a client whose dialTimeout is shorter than its
+// handshake cannot connect at all, whatever the server does.
 func TestOverlappingReconnectsGetEveryAddress(t *testing.T) {
 	const token = "reverse-secret"
 	for name, c := range map[string]struct{ liveness, dial time.Duration }{
-		"dialTimeout below the liveness timeout": {800 * time.Millisecond, 300 * time.Millisecond},
-		"dialTimeout just above it":              {500 * time.Millisecond, 600 * time.Millisecond},
-		"dialTimeout well above it":              {300 * time.Millisecond, 3 * time.Second},
+		"dialTimeout below the liveness timeout": {2500 * time.Millisecond, time.Second},
+		"dialTimeout just above it":              {time.Second, 1200 * time.Millisecond},
+		"dialTimeout well above it":              {300 * time.Millisecond, 5 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			server := startServerWith(t, serverConfig(t, dir, token), func(s *Server) { s.livenessTimeout = c.liveness })
+			var clientLogs, serverLogs lockedBuffer
+			t.Cleanup(func() {
+				if t.Failed() {
+					t.Logf("client:\n%s\nserver:\n%s", clientLogs.String(), serverLogs.String())
+				}
+			})
+			server := startServerWith(t, serverConfig(t, dir, token), func(s *Server) {
+				s.livenessTimeout = c.liveness
+				s.deps.Logger = logTo(&serverLogs).Logger
+			})
 			pin := filepath.Join(dir, "server.crt")
 			target := taggedEchoServer(t, "T:")
 			var bindings []ClientBinding
@@ -48,8 +86,7 @@ func TestOverlappingReconnectsGetEveryAddress(t *testing.T) {
 
 			cfg := clientConfig(t, server.Addr().String(), token, pin, bindings)
 			cfg.DialTimeout = config.Duration(c.dial)
-			var logs bytes.Buffer
-			deps := newDeps(&logs)
+			deps := logTo(&clientLogs)
 			stop := startClient(t, cfg, deps)
 			waitReady(t, deps)
 			for _, b := range bindings {
@@ -58,7 +95,10 @@ func TestOverlappingReconnectsGetEveryAddress(t *testing.T) {
 				}
 			}
 			stop()
-			if n := strings.Count(logs.String(), "binding refused"); n != 0 {
+			if c.dial < c.liveness && !strings.Contains(clientLogs.String(), "session ended; reconnecting") {
+				t.Error("the client never gave up on an attempt, so no attempts overlapped")
+			}
+			if n := strings.Count(clientLogs.String(), "binding refused"); n != 0 {
 				t.Errorf("%d bindings were refused to the only client that wants them", n)
 			}
 		})
@@ -224,11 +264,18 @@ func TestEveryClientCanReconnectAtOnce(t *testing.T) {
 
 	conns := make([]net.Conn, clients)
 	for i := range conns {
+		// The system refuses connections while the accept queue is full, which
+		// says nothing about the server's own limits.
 		conn, err := net.Dial("tcp", server.Addr().String())
+		for deadline := time.Now().Add(20 * time.Second); err != nil && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
+			conn, err = net.Dial("tcp", server.Addr().String())
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer conn.Close()
+		conn.(*net.TCPConn).SetLinger(0) // so repeated runs do not use up local ports
 		conn.SetDeadline(time.Now().Add(time.Minute))
 		conns[i] = conn
 	}
