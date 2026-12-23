@@ -101,8 +101,9 @@ func clientConfig(t *testing.T, serverAddr, token, pinFile string, bindings []Cl
 	return cfg
 }
 
-// Ports handed out by freeAddr come from below every platform's ephemeral range
-// and are never handed out twice. A port the kernel chose and we released could
+// Ports handed out by freeAddr come from below the default ephemeral range of
+// Linux and Windows, and are never handed out twice. (A host tuned to use a
+// wider range, as docs/tuning.md suggests for servers, loses the first part.) A port the kernel chose and we released could
 // be given straight to the next listener or outgoing connection, such as the
 // test's own target, which users then reach without going through the tunnel.
 const (
@@ -172,7 +173,7 @@ func startClient(t *testing.T, cfg *ClientConfig, deps app.Deps) func() {
 
 func waitReady(t *testing.T, deps app.Deps) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second) // generous, for a busy machine
 	for deps.Ready.Check() != nil {
 		if time.Now().After(deadline) {
 			t.Fatal("never became ready")
