@@ -66,9 +66,9 @@ func sessionConfig(logOutput io.Writer, window config.ByteSize) *yamux.Config {
 	cfg.ConnectionWriteTimeout = sessionWriteTimeout
 	cfg.MaxStreamWindowSize = uint32(window)
 	cfg.StreamCloseTimeout = sessionStreamCloseTimeout
-	// Off, because the library never acknowledges a stream whose FIN arrives
-	// before it is accepted, and would then end the whole session while the
-	// reply to such a request is still on its way. Keepalive finds dead peers.
+	// Off, because clients up to v0.1.0 never acknowledge a stream whose FIN
+	// arrives before they accept it, and this would then end the whole session.
+	// Keepalive finds dead peers.
 	cfg.StreamOpenTimeout = 0
 	cfg.LogOutput = logOutput
 	cfg.Logger = nil

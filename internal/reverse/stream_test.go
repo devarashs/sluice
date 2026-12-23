@@ -332,13 +332,13 @@ func TestSessionSurvivesEveryWayToEndAStream(t *testing.T) {
 	}
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		server.conn.mu.Lock()
-		left := len(server.conn.finished)
+		left := len(server.conn.streams)
 		server.conn.mu.Unlock()
 		if left == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Logf("%d finished streams still recorded, for forget to clear", left)
+			t.Errorf("%d streams are still followed", left)
 			break
 		}
 	}
@@ -428,5 +428,190 @@ func TestRelayEndsWithItsSession(t *testing.T) {
 				t.Fatal("the relay outlived its session")
 			}
 		})
+	}
+}
+
+// TestRequestsEndedBeforeAcceptKeepNoSlot opens as many streams as may be
+// waiting for an acknowledgement, all half-closed before the client accepts
+// them. While their replies are pending, one more must still open.
+func TestRequestsEndedBeforeAcceptKeepNoSlot(t *testing.T) {
+	server, client := tunnelPair(t, func(*yamux.Config) {})
+	backlog := yamux.DefaultConfig().AcceptBacklog
+	users := make([]*tunnelStream, backlog)
+	for i := range users {
+		stream, err := server.open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream.CloseWrite()
+		users[i] = stream
+	}
+	arrived := func() bool {
+		client.conn.mu.Lock()
+		defer client.conn.mu.Unlock()
+		n := 0
+		for _, s := range client.conn.streams {
+			if s.peerFinished {
+				n++
+			}
+		}
+		return n == backlog
+	}
+	for deadline := time.Now().Add(5 * time.Second); !arrived(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the streams did not all arrive")
+		}
+	}
+	targets := make(chan *tunnelStream, backlog+1)
+	go func() {
+		for {
+			stream, err := client.accept()
+			if err != nil {
+				return
+			}
+			targets <- stream
+		}
+	}()
+
+	opened := make(chan error, 1)
+	go func() {
+		_, err := server.open()
+		opened <- err
+	}()
+	select {
+	case err := <-opened:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("stream %d could not be opened", backlog+1)
+	}
+
+	// The late acknowledgement does not get in the way of the replies.
+	for range backlog {
+		target := <-targets
+		target.Write([]byte("reply"))
+		target.CloseWrite()
+	}
+	for _, user := range users {
+		user.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if got, err := io.ReadAll(user); err != nil || string(got) != "reply" {
+			t.Fatalf("reply = %q, %v", got, err)
+		}
+	}
+}
+
+// breakingTarget sends reply to whoever connects and then resets the
+// connection. If accepted is not nil it hands the connection over instead.
+func breakingTarget(t *testing.T, reply []byte, accepted chan<- net.Conn) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			if accepted != nil {
+				accepted <- conn
+				continue
+			}
+			conn.Write(reply)
+			time.Sleep(100 * time.Millisecond) // let the reply out of the kernel
+			conn.(*net.TCPConn).SetLinger(0)
+			conn.Close()
+		}
+	}()
+	return l.Addr().String()
+}
+
+func TestBrokenConnectionIsNotPassedOnAsComplete(t *testing.T) {
+	const token = "reverse-secret"
+	dir := t.TempDir()
+	server := startServerWith(t, serverConfig(t, dir, token), func(*Server) {})
+	reply := bytes.Repeat([]byte("r"), 300<<10)
+	accepted := make(chan net.Conn, 1)
+	bindings := []ClientBinding{
+		{PublicAddr: freeAddr(t), TargetAddr: breakingTarget(t, reply, nil)},
+		{PublicAddr: freeAddr(t), TargetAddr: breakingTarget(t, nil, accepted)},
+	}
+	deps := newDeps(nil)
+	defer startClient(t, clientConfig(t, server.Addr().String(), token, filepath.Join(dir, "server.crt"), bindings), deps)()
+	waitReady(t, deps)
+
+	t.Run("target", func(t *testing.T) {
+		user, err := net.Dial("tcp", bindings[0].PublicAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer user.Close()
+		user.SetReadDeadline(time.Now().Add(10 * time.Second))
+		got, err := io.ReadAll(user)
+		if err == nil || isTimeoutErr(err) {
+			t.Errorf("err = %v, want the user told that the connection broke", err)
+		}
+		if !bytes.Equal(got, reply) {
+			t.Errorf("the user got %d of the %d bytes sent before that", len(got), len(reply))
+		}
+	})
+	t.Run("user", func(t *testing.T) {
+		user, err := net.Dial("tcp", bindings[1].PublicAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		user.Write([]byte("half an upload"))
+		target := <-accepted
+		defer target.Close()
+		target.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.ReadFull(target, make([]byte, len("half an upload"))); err != nil {
+			t.Fatal(err)
+		}
+		user.(*net.TCPConn).SetLinger(0)
+		user.Close()
+		if _, err := target.Read(make([]byte, 1)); err == nil || err == io.EOF || isTimeoutErr(err) {
+			t.Errorf("err = %v, want the target told that the connection broke", err)
+		}
+	})
+}
+
+// TestFinishedReplySurvivesTheEndOfItsSession ends the session while a complete
+// reply is still on its way to a slow user.
+func TestFinishedReplySurvivesTheEndOfItsSession(t *testing.T) {
+	server, client := tunnelPair(t, func(*yamux.Config) {})
+	near, far := openStream(t, server, client)
+	user, local := net.Pipe() // no kernel buffer: every byte waits for the user
+	defer user.Close()
+	done := make(chan relay.Result, 1)
+	go func() { done <- near.relay(context.Background(), local, false, relay.Options{}) }()
+
+	reply := bytes.Repeat([]byte("reply..."), 25<<10)
+	if _, err := far.Write(reply); err != nil {
+		t.Fatal(err)
+	}
+	far.CloseWrite()
+	far.Write(nil)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		finished := false
+		server.conn.note(near.StreamID(), func(s *muxStream) { finished = s.peerFinished })
+		if finished {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the end of the reply did not arrive")
+		}
+	}
+	client.Session.Close()
+	<-server.CloseChan()
+
+	user.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if got, err := io.ReadAll(user); err != nil || !bytes.Equal(got, reply) {
+		t.Errorf("the user got %d of %d bytes, %v", len(got), len(reply), err)
+	}
+	if result := <-done; errors.Is(result.Err, yamux.ErrSessionShutdown) {
+		t.Error("a complete reply was treated as cut short, which resets the user")
 	}
 }
