@@ -117,7 +117,7 @@ func (f *Forwarder) handle(ctx context.Context, client net.Conn) {
 	}
 	if err := f.cfg.ProxyProtocol.Send(target, client, f.cfg.DialTimeout.Duration()); err != nil {
 		f.metrics.DialFailed()
-		f.unreachable.Log(f.deps.Logger, slog.LevelWarn, "target closed before the client was announced", "target", f.cfg.TargetAddr, "error", err)
+		f.unreachable.Log(f.deps.Logger, slog.LevelWarn, "could not send header to target", "target", f.cfg.TargetAddr, "error", err)
 		target.Close()
 		client.Close()
 		return

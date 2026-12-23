@@ -44,8 +44,8 @@ type ReceiverConfig struct {
 	TargetAddr string `json:"targetAddr"`
 	// ProxyProtocol, when "v2", starts every connection to the target with a
 	// PROXY protocol header naming the host that connected to this receiver.
-	// That is the entry: clients behind it are not known here. The target must
-	// expect the header.
+	// When that is an entry, clients behind it are not known here. The target
+	// must expect the header.
 	ProxyProtocol proxyproto.Version `json:"proxyProtocol"`
 	// CertFile and KeyFile hold the receiver's certificate. When neither
 	// exists a pair is generated. Defaults receiver.crt and receiver.key.
@@ -186,7 +186,7 @@ func (r *Receiver) handle(ctx context.Context, raw net.Conn) {
 	}
 	if err := r.cfg.ProxyProtocol.Send(target, raw, r.cfg.DialTimeout.Duration()); err != nil {
 		r.metrics.DialFailed()
-		r.unreachable.Log(r.deps.Logger, slog.LevelWarn, "target closed before the client was announced", "target", r.cfg.TargetAddr, "error", err)
+		r.unreachable.Log(r.deps.Logger, slog.LevelWarn, "could not send header to target", "target", r.cfg.TargetAddr, "error", err)
 		target.Close()
 		conn.Close()
 		return
