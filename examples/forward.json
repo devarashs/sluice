@@ -6,7 +6,7 @@
   "idleTimeout": "10m",
 
   "limits": {
-    "maxConnections": 200000,
+    "maxConnections": 150000,
     "perClient": { "connectionsPerSecond": 50, "burst": 200 }
   },
 
