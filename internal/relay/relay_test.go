@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -581,5 +582,47 @@ func TestConnectionTimeoutIsNotAPoke(t *testing.T) {
 	}()
 	if result := awaitResult(t, results, 2*time.Second); !errors.Is(result.Err, syscall.ETIMEDOUT) {
 		t.Fatalf("Err = %v, want the connection's timeout", result.Err)
+	}
+}
+
+// abortable records how the relay ended it.
+type abortable struct {
+	net.Conn
+	aborted, closed atomic.Bool
+}
+
+func (c *abortable) Abort()       { c.aborted.Store(true); c.Conn.Close() }
+func (c *abortable) Close() error { c.closed.Store(true); return c.Conn.Close() }
+
+func TestOnlyAFailureAborts(t *testing.T) {
+	broken := &net.OpError{Op: "read", Err: errors.New("connection reset")}
+	for name, c := range map[string]struct {
+		readErr error // from the other side
+		opts    Options
+		cancel  bool
+		aborts  bool
+	}{
+		"failure": {readErr: broken, aborts: true},
+		"end":     {readErr: io.EOF},
+		"idle":    {opts: Options{IdleTimeout: 50 * time.Millisecond}},
+		"cancel":  {cancel: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			near, _ := pipePair(t)
+			other, _ := pipePair(t)
+			conn := &abortable{Conn: near}
+			if c.readErr != nil {
+				other = &failingConn{Conn: other, err: c.readErr}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if c.cancel {
+				cancel()
+			}
+			Pipe(ctx, conn, other, c.opts)
+			if conn.aborted.Load() != c.aborts || conn.closed.Load() == c.aborts {
+				t.Errorf("aborted = %v, closed = %v", conn.aborted.Load(), conn.closed.Load())
+			}
+		})
 	}
 }
