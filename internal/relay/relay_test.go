@@ -435,8 +435,13 @@ func TestPokesKeepDataIntact(t *testing.T) {
 			closeForWriting(t, left)
 			closeForWriting(t, right)
 			result := awaitResult(t, results, 5*time.Second)
-			if result.Err != nil || result.BytesAToB != int64(len(up)) || result.BytesBToA != int64(len(down)) {
-				t.Errorf("result = %+v, want %d bytes each way and no error", result, len(up))
+			if result.BytesAToB != int64(len(up)) || result.BytesBToA != int64(len(down)) {
+				t.Errorf("result = %+v, want %d bytes each way", result, len(up))
+			}
+			// Unlike a socket, a net.Pipe whose far end has closed refuses to
+			// have its deadline cleared after the last poke.
+			if result.Err != nil && !(kind == "pipe" && errors.Is(result.Err, io.ErrClosedPipe)) {
+				t.Errorf("Err = %v, want nil", result.Err)
 			}
 		})
 	}
