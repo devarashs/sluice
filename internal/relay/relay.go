@@ -157,8 +157,7 @@ type relayRun struct {
 	closeOnce sync.Once
 
 	// halfClose is true only when both connections can signal EOF on one
-	// direction while keeping the other open. When either cannot — a yamux
-	// stream is the case that matters — half-closing one side would strand the
+	// direction while keeping the other open. When either cannot, half-closing one side would strand the
 	// other half-open, so the first clean EOF closes the whole relay instead.
 	halfClose bool
 
@@ -176,7 +175,8 @@ func newRelayRun(a, b net.Conn, opts Options) *relayRun {
 }
 
 // canHalfClose reports whether c can close its write side alone, leaving its
-// read side open. TCP connections can; yamux streams and net.Pipe cannot.
+// read side open. TCP and TLS connections and tunnel streams can; net.Pipe
+// cannot.
 func canHalfClose(c net.Conn) bool {
 	_, ok := c.(interface{ CloseWrite() error })
 	return ok

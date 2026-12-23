@@ -21,7 +21,6 @@ import (
 	"github.com/devarashs/sluice/internal/listen"
 	"github.com/devarashs/sluice/internal/logging"
 	"github.com/devarashs/sluice/internal/metrics"
-	"github.com/devarashs/sluice/internal/relay"
 	"github.com/devarashs/sluice/internal/serving"
 )
 
@@ -380,13 +379,13 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingC
 		return
 	}
 
-	session, err := yamux.Server(conn, sessionConfig(logWriter{s.deps.Logger}, s.cfg.StreamWindow))
+	session, err := newTunnel(conn, sessionConfig(logWriter{s.deps.Logger}, s.cfg.StreamWindow), yamux.Server)
 	if err != nil {
 		s.deps.Logger.Warn("failed to start session", "client", clientAddr, "error", err)
 		conn.Close()
 		return
 	}
-	self.establish(session)
+	self.establish(session.Session)
 	keep()
 	s.clients.Add(1)
 	s.deps.Logger.Info("client connected", "client", clientAddr, "bound", bound, "requested", len(hello.Bindings))
@@ -452,7 +451,7 @@ func (s *Server) bindAll(ctx context.Context, bindings []Binding, wants []*want,
 
 // runSession serves every bound public listener, opening a stream to the
 // client for each user connection, until the session closes or ctx ends.
-func (s *Server) runSession(ctx context.Context, session *yamux.Session, listeners []boundListener, self *tenant) {
+func (s *Server) runSession(ctx context.Context, session *tunnel, listeners []boundListener, self *tenant) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -476,7 +475,7 @@ func (s *Server) runSession(ctx context.Context, session *yamux.Session, listene
 		loops.Add(1)
 		go func(bl boundListener) {
 			defer loops.Done()
-			handler := s.streamHandler(session, bl.id)
+			handler := s.streamHandler(session, self, bl.id)
 			// A public listener's Serve returns when sessionCtx ends.
 			_ = bl.listener.Serve(sessionCtx, handler)
 		}(bl)
@@ -486,9 +485,18 @@ func (s *Server) runSession(ctx context.Context, session *yamux.Session, listene
 
 // streamHandler returns the per-user-connection handler for one binding: open
 // a stream, tag it with the binding id, and relay.
-func (s *Server) streamHandler(session *yamux.Session, bindingID uint16) listen.Handler {
+func (s *Server) streamHandler(session *tunnel, self *tenant, bindingID uint16) listen.Handler {
 	return func(ctx context.Context, user net.Conn) {
-		stream, err := session.OpenStream()
+		// ctx ends once the drain timeout has passed, for every connection of
+		// the session at about the same time. If the client is stuck, only
+		// closing the session frees a write in progress. The raw connection
+		// goes first, so that no goodbye is waited for.
+		stop := context.AfterFunc(ctx, func() {
+			self.conn.Close()
+			session.Close()
+		})
+		defer stop()
+		stream, err := session.open()
 		if err != nil {
 			// The session is gone; count it like an unreachable next hop and
 			// let the session teardown proceed.
@@ -498,11 +506,11 @@ func (s *Server) streamHandler(session *yamux.Session, bindingID uint16) listen.
 		}
 		if err := WriteStreamHeader(stream, bindingID); err != nil {
 			s.metrics.DialFailed()
-			stream.Close()
+			stream.reset()
 			user.Close()
 			return
 		}
-		result := relay.Pipe(ctx, user, stream, s.cfg.RelayOptions())
+		result := stream.relay(ctx, user, false, s.cfg.RelayOptions())
 		s.metrics.RecordRelay(result)
 	}
 }
