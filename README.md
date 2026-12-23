@@ -177,6 +177,11 @@ fields are rejected at load with the line and field named, so a typo can never
 silently disable a limit. See the files in [`examples/`](examples) for every
 field.
 
+**Client addresses.** Backends see sluice's address unless `forward` or
+`tls receiver` is set to send a PROXY protocol header. How to turn it on, and
+which address each mode can report, is in
+[`docs/proxy-protocol.md`](docs/proxy-protocol.md).
+
 **Deployment.** A templated systemd unit is in
 [`examples/sluice@.service`](examples/sluice@.service), and tuning for high
 connection counts — file-descriptor limits and the kernel settings that matter
