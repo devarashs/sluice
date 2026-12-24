@@ -2,6 +2,7 @@ package reverse
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -32,6 +33,7 @@ const (
 	muxHeaderSize       = 12
 	muxTypeData         = 0
 	muxTypeWindowUpdate = 1
+	muxTypeGoAway       = 3
 	muxFlagSYN          = 1 << 0
 	muxFlagACK          = 1 << 1
 	muxFlagFIN          = 1 << 2
@@ -63,6 +65,10 @@ type muxConn struct {
 	mu      sync.Mutex // guards the fields below, never held while writing
 	queue   []byte     // frames waiting for a frame boundary
 	streams map[uint32]*muxStream
+
+	// leaving is closed when the peer says that it takes no more streams.
+	leaving chan struct{}
+	left    sync.Once
 }
 
 // muxStream is what has been said about one stream, from the SYN that opens it
@@ -75,7 +81,7 @@ type muxStream struct {
 }
 
 func newMuxConn(conn net.Conn) *muxConn {
-	return &muxConn{Conn: conn, streams: make(map[uint32]*muxStream)}
+	return &muxConn{Conn: conn, streams: make(map[uint32]*muxStream), leaving: make(chan struct{})}
 }
 
 func (c *muxConn) Read(p []byte) (int, error) {
@@ -104,6 +110,10 @@ func (c *muxConn) Read(p []byte) (int, error) {
 
 // received notes a frame header from the peer.
 func (c *muxConn) received(header []byte) {
+	if header[1] == muxTypeGoAway {
+		c.left.Do(func() { close(c.leaving) })
+		return
+	}
 	flags := binary.BigEndian.Uint16(header[2:])
 	if header[1] > muxTypeWindowUpdate || flags == 0 {
 		return
@@ -257,6 +267,35 @@ func newTunnel(conn net.Conn, cfg *yamux.Config, start func(io.ReadWriteCloser, 
 		cancel()
 	}()
 	return &tunnel{Session: session, conn: mux, ended: ended}, nil
+}
+
+// flushTimeout bounds how long a session that is done waits for its peer to
+// have received everything.
+const flushTimeout = 2 * time.Second
+
+// flush waits until the peer has received all that was sent. Closing the
+// connection while the peer's window updates are still coming in would make
+// the kernel reset it, and the peer would lose what it had not read yet.
+func (t *tunnel) flush() {
+	received := make(chan struct{})
+	go func() {
+		_, _ = t.Ping() // answered in order, or fails with the session
+		close(received)
+	}()
+	select {
+	case <-received:
+	case <-time.After(flushTimeout):
+	}
+}
+
+// abort ends the session without a goodbye, which a stuck peer could delay.
+func (t *tunnel) abort() {
+	conn := t.conn.Conn
+	if wrapped, ok := conn.(*tls.Conn); ok {
+		conn = wrapped.NetConn()
+	}
+	conn.Close()
+	t.Session.Close()
 }
 
 // open is OpenStream with a tunnelStream.

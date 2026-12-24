@@ -95,6 +95,8 @@ func clientConfig(t *testing.T, serverAddr, token, pinFile string, bindings []Cl
 		ReconnectMinBackoff: config.Duration(50 * time.Millisecond),
 		ReconnectMaxBackoff: config.Duration(200 * time.Millisecond),
 	}
+	// Many tests stop the client while users are still connected.
+	cfg.Listener.DrainTimeout = config.Duration(300 * time.Millisecond)
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}

@@ -207,7 +207,7 @@ same applies to `limits.perClient` when the public ports are balanced.
 | Path | What |
 | --- | --- |
 | `/healthz` | liveness, always `ok` while the process runs |
-| `/readyz` | readiness; `503` until the mode is accepting, and again while it drains |
+| `/readyz` | readiness; `503` until the mode is accepting, and again from the moment shutdown starts |
 | `/metrics` | Prometheus metrics, all prefixed `sluice_` |
 | `/debug/pprof/` | Go profiles |
 
@@ -216,7 +216,25 @@ the network, and sluice logs a warning when you do.
 
 **Shutdown.** One `SIGINT` or `SIGTERM` starts a graceful drain: the mode stops
 accepting, lets connections in flight finish for `listener.drainTimeout`, then
-closes the rest. A second signal exits at once.
+closes the rest. `/readyz` reports `503` from the start, and the admin endpoints
+answer until the drain is over. A second signal exits at once.
+
+Behind a load balancer, set the top-level `shutdownDelay` (default `"0s"`) a
+little above the time it takes to notice a failing `/readyz`. Sluice then goes
+on accepting for that long before the drain begins, so no new connection is
+refused. Keep the delay, the drain timeout and a few seconds to spare within the
+service manager's stop timeout (`TimeoutStopSec` in systemd).
+
+A reverse client tells its server that it is leaving and finishes the
+connections it has. The server releases the public ports at once, so a
+replacement client can take them while the old one still drains. Users who
+connect at that very moment can be cut off, more than one on a busy port. A
+v0.1.0 server does not release the ports: until the client has drained, it
+accepts every new user only to close the connection.
+
+Start a replacement after the old client has begun to stop, not before. A port
+that is refused because another client holds it is not asked for again until the
+client reconnects.
 
 **Configuration.** Durations are strings with a unit (`"30s"`, `"10m"`); sizes
 are strings with a unit (`"64KiB"`) or a plain byte count. Unknown or misspelled

@@ -6,7 +6,9 @@
 // The shape is the same for every mode so that operating one sluice process
 // is operating all of them: the same log format, the same admin endpoints,
 // the same shutdown sequence. One signal begins a graceful stop that lets
-// connections drain; a second signal ends the process at once.
+// connections drain; a second signal ends the process at once. From the first
+// signal /readyz reports not ready, and the admin endpoints answer until the
+// drain is over.
 package app
 
 import (
@@ -18,10 +20,12 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/devarashs/sluice/internal/admin"
+	"github.com/devarashs/sluice/internal/config"
 	"github.com/devarashs/sluice/internal/logging"
 	"github.com/devarashs/sluice/internal/metrics"
 	"github.com/devarashs/sluice/internal/process"
@@ -40,6 +44,10 @@ type Common struct {
 	Log     logging.Config `json:"log"`
 	Process process.Config `json:"process"`
 	Admin   admin.Config   `json:"admin"`
+	// ShutdownDelay is how long the mode carries on as normal after /readyz
+	// has begun to report not ready, so that a load balancer can stop sending
+	// new connections before they are refused. Default 0.
+	ShutdownDelay config.Duration `json:"shutdownDelay"`
 }
 
 // Validate validates each shared block under its JSON name.
@@ -49,6 +57,9 @@ func (c *Common) Validate() error {
 	}
 	if err := c.Process.Validate("process"); err != nil {
 		return err
+	}
+	if c.ShutdownDelay < 0 {
+		return config.Invalid("shutdownDelay", "must not be negative, got %s", c.ShutdownDelay)
 	}
 	return c.Admin.Validate("admin")
 }
@@ -93,8 +104,24 @@ func RunContext(ctx context.Context, common Common, stderr io.Writer, main Main)
 	ready := NewReadiness()
 	deps := Deps{Logger: logger, Registry: registry, Ready: ready}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// Shutdown happens in stages, so each has a context of its own: ctx ends
+	// with the signal, modeCtx after the delay, and adminCtx once the mode has
+	// drained.
+	modeCtx, stopMode := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopMode()
+	defer context.AfterFunc(ctx, func() {
+		ready.stop()
+		if delay := common.ShutdownDelay.Duration(); delay > 0 {
+			logger.Info("shutting down; no longer ready", "shutdownDelay", delay)
+			select {
+			case <-time.After(delay):
+			case <-modeCtx.Done():
+			}
+		}
+		stopMode()
+	})()
+	adminCtx, stopAdmin := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopAdmin()
 
 	adminDone := make(chan error, 1)
 	if common.Admin.Disabled {
@@ -107,18 +134,12 @@ func RunContext(ctx context.Context, common Common, stderr io.Writer, main Main)
 			return ExitError
 		}
 		deps.AdminAddr = listener.Addr()
-		go func() { adminDone <- server.Serve(ctx, listener) }()
+		go func() { adminDone <- server.Serve(adminCtx, listener) }()
 	}
 
-	mainDone := make(chan error, 1)
-	go func() {
-		err := main(ctx, deps)
-		// Whatever ended main also ends the admin listener.
-		cancel()
-		mainDone <- err
-	}()
-
-	mainErr := <-mainDone
+	mainErr := main(modeCtx, deps)
+	// Whatever ended main also ends the admin listener.
+	stopAdmin()
 	adminErr := <-adminDone
 
 	exit := ExitOK

@@ -393,6 +393,7 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingC
 	s.runSession(ctx, session, listeners, self)
 
 	s.clients.Add(-1)
+	session.flush()
 	session.Close()
 	conn.Close()
 	s.deps.Logger.Info("client disconnected", "client", clientAddr)
@@ -450,7 +451,8 @@ func (s *Server) bindAll(ctx context.Context, bindings []Binding, wants []*want,
 }
 
 // runSession serves every bound public listener, opening a stream to the
-// client for each user connection, until the session closes or ctx ends.
+// client for each user connection, until the session closes, the client
+// starts to shut down, or ctx ends.
 func (s *Server) runSession(ctx context.Context, session *tunnel, listeners []boundListener, self *tenant) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -461,6 +463,8 @@ func (s *Server) runSession(ctx context.Context, session *tunnel, listeners []bo
 	go func() {
 		select {
 		case <-session.CloseChan():
+		case <-session.conn.leaving:
+			// The client is shutting down. What is in flight may finish.
 		case <-sessionCtx.Done():
 		}
 		cancel()
@@ -498,7 +502,7 @@ func (s *Server) streamHandler(session *tunnel, self *tenant, bindingID uint16) 
 		defer stop()
 		stream, err := session.open()
 		if err != nil {
-			// The session is gone; count it like an unreachable next hop and
+			// The session is gone or going; count it like an unreachable next hop and
 			// let the session teardown proceed.
 			s.metrics.DialFailed()
 			user.Close()
