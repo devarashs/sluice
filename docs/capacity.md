@@ -24,6 +24,11 @@ This is the method and the tools. Tuning the host first is in
 - **Throughput per connection.** For connections moving data, the limit is CPU
   and copy efficiency. The `splice` path copies in the kernel; the buffered
   path copies through the pooled buffer.
+- **Slow readers through a reverse tunnel.** On top of the pooled buffers, each
+  end holds what has arrived through the tunnel until its local socket takes
+  it, up to `streamWindow` (1MiB by default) per connection. Normally that is
+  little, but users who read slowly can fill it, so the worst case on a reverse
+  server is `limits.maxConnections` times `streamWindow`.
 - **Connection setup rate.** New connections per second, bounded by the accept
   path, the concurrency cap, and the host's ephemeral-port range and file
   descriptors.

@@ -92,14 +92,30 @@ func (c *Config) Dialer() *net.Dialer {
 	}
 }
 
-// Listen binds addr with the configured listener settings and the
-// configured limits as guards.
-func (c *Config) Listen(addr string, logger *slog.Logger) (*listen.Listener, error) {
+// Guards builds the configured limits. The limits hold across every listener
+// given the same Guards, so a mode builds them once.
+func (c *Config) Guards() (listen.Guards, error) {
 	perClient, err := limits.NewPerClient(c.Limits.PerClient)
+	if err != nil {
+		return listen.Guards{}, err
+	}
+	return listen.Guards{Cap: limits.NewConcurrency(c.Limits.MaxConnections), PerClient: perClient}, nil
+}
+
+// Listen binds the only listener of a mode, with the configured listener
+// settings and limits. A mode with several listeners builds Guards once and
+// passes them to ListenGuarded instead.
+func (c *Config) Listen(addr string, logger *slog.Logger) (*listen.Listener, error) {
+	guards, err := c.Guards()
 	if err != nil {
 		return nil, err
 	}
-	guards := listen.Guards{Cap: limits.NewConcurrency(c.Limits.MaxConnections), PerClient: perClient}
+	return c.ListenGuarded(addr, guards, logger)
+}
+
+// ListenGuarded binds addr with the configured listener settings, subject to
+// limits shared with other listeners.
+func (c *Config) ListenGuarded(addr string, guards listen.Guards, logger *slog.Logger) (*listen.Listener, error) {
 	return listen.Listen(addr, c.Listener, guards, logger)
 }
 

@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,16 +101,34 @@ func clientConfig(t *testing.T, serverAddr, token, pinFile string, bindings []Cl
 	return cfg
 }
 
+// Ports handed out by freeAddr come from below the default ephemeral range of
+// Linux and Windows, and are never handed out twice. (A host tuned to use a
+// wider range, as docs/tuning.md suggests for servers, loses the first part.) A port the kernel chose and we released could
+// be given straight to the next listener or outgoing connection, such as the
+// test's own target, which users then reach without going through the tunnel.
+const (
+	firstTestPort = 20000
+	testPorts     = 10000
+)
+
+var (
+	testPortBase = rand.IntN(testPorts) // so concurrent test runs rarely meet
+	testPortNext atomic.Int64
+)
+
 // freeAddr returns a currently free loopback address for a public binding.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for range testPorts {
+		port := firstTestPort + (testPortBase+int(testPortNext.Add(1)))%testPorts
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		if l, err := net.Listen("tcp", addr); err == nil {
+			l.Close()
+			return addr
+		}
 	}
-	addr := l.Addr().String()
-	l.Close()
-	return addr
+	t.Fatal("no free port")
+	return ""
 }
 
 func startServer(t *testing.T, cfg *ServerConfig, deps app.Deps) (*Server, func()) {
@@ -152,7 +173,7 @@ func startClient(t *testing.T, cfg *ClientConfig, deps app.Deps) func() {
 
 func waitReady(t *testing.T, deps app.Deps) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second) // generous, for a busy machine
 	for deps.Ready.Check() != nil {
 		if time.Now().After(deadline) {
 			t.Fatal("never became ready")

@@ -360,7 +360,7 @@ func TestNextBackoffDoublesToTheCap(t *testing.T) {
 	var d time.Duration
 	seen := []time.Duration{}
 	for i := 0; i < 12; i++ {
-		d = nextBackoff(d)
+		d = NextAcceptBackoff(d)
 		seen = append(seen, d)
 	}
 	if seen[0] != minAcceptBackoff || seen[1] != 2*minAcceptBackoff || seen[len(seen)-1] != maxAcceptBackoff {

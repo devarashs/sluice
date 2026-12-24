@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -48,8 +49,24 @@ type ServerConfig struct {
 	CertHosts []string `json:"certHosts"`
 	// HandshakeTimeout bounds TLS plus the client hello. Default 10s.
 	HandshakeTimeout config.Duration `json:"handshakeTimeout"`
-	// MaxClients caps simultaneous client sessions. Default 128.
+	// MaxClients caps simultaneous authenticated client sessions. Default 128.
 	MaxClients int `json:"maxClients"`
+	// MaxPendingClients caps tunnel connections that have not authenticated
+	// yet. When it is reached, the oldest connection of the busiest source is
+	// closed to admit a new one. Default 256, or maxClients if that is more,
+	// so that every client can reconnect at once.
+	MaxPendingClients int `json:"maxPendingClients"`
+	// TunnelPerClient rate-limits new connections to the tunnel address per
+	// client address, separately from limits.perClient, which covers users of
+	// the public ports. It is always on. The defaults suit every client being
+	// behind one address: a burst of maxClients, and a rate that lets all of
+	// them through again every ten seconds, at least 10 per second.
+	TunnelPerClient limits.PerClientConfig `json:"tunnelPerClient"`
+	// StreamWindow is how much one tunnelled connection may have in flight
+	// towards this end, and so how much memory it can take here while its
+	// local reader is slow. Default 1MiB, from 256KiB to 64MiB. The two ends
+	// may differ.
+	StreamWindow config.ByteSize `json:"streamWindow"`
 }
 
 // Defaults applied by Validate.
@@ -58,6 +75,9 @@ const (
 	DefaultServerKeyFile    = "reverse-server.key"
 	DefaultMaxClients       = 128
 	DefaultHandshakeTimeout = 10 * time.Second
+
+	DefaultMaxPendingClients = 256
+	DefaultTunnelRate        = 10
 )
 
 // Validate applies defaults and checks every field.
@@ -95,7 +115,23 @@ func (c *ServerConfig) Validate() error {
 	if c.MaxClients == 0 {
 		c.MaxClients = DefaultMaxClients
 	}
-	return nil
+	if err := validateStreamWindow(&c.StreamWindow); err != nil {
+		return err
+	}
+	if c.MaxPendingClients < 0 {
+		return config.Invalid("maxPendingClients", "must not be negative, got %d", c.MaxPendingClients)
+	}
+	if c.MaxPendingClients == 0 {
+		c.MaxPendingClients = max(DefaultMaxPendingClients, c.MaxClients)
+	}
+	if c.TunnelPerClient.ConnectionsPerSecond == 0 {
+		c.TunnelPerClient.ConnectionsPerSecond = max(DefaultTunnelRate, float64(c.MaxClients)/10)
+	}
+	if rate := c.TunnelPerClient.ConnectionsPerSecond; c.TunnelPerClient.Burst == 0 && rate > 0 && rate < math.MaxInt32 {
+		// Every client may sit behind one NAT and reconnect at once.
+		c.TunnelPerClient.Burst = max(int(math.Ceil(rate)), c.MaxClients)
+	}
+	return c.TunnelPerClient.Validate("tunnelPerClient")
 }
 
 // Server is a bound `sluice reverse server` instance.
@@ -107,6 +143,19 @@ type Server struct {
 	clientCap *limits.Concurrency
 	metrics   *metrics.Connections
 	badClient *logging.Throttle
+
+	// pending and tunnelRate protect the tunnel port before a peer has proved
+	// it holds the token. refused throttles the logging of what they turn away.
+	pending    *pendingSet
+	tunnelRate *limits.PerClient
+	refused    *logging.Throttle
+
+	// bindings makes every public address the property of one session.
+	// openPublic binds one, and livenessTimeout is how long the holder of a
+	// contested address has to answer; both are fields so tests can set them.
+	bindings        *registry
+	openPublic      func(addr string) (*listen.Listener, error)
+	livenessTimeout time.Duration
 
 	clients atomic.Int64 // connected client sessions
 
@@ -134,6 +183,21 @@ func NewServer(cfg *ServerConfig, deps app.Deps) (*Server, error) {
 		deps.Logger.Info("loaded certificate", "certFile", cfg.CertFile, "fingerprint", fingerprint)
 	}
 
+	tunnelRate, err := limits.NewPerClient(cfg.TunnelPerClient)
+	if err != nil {
+		return nil, fmt.Errorf("reverse server: %w", err)
+	}
+
+	// One set of limits for every binding of every client.
+	guards, err := cfg.Guards()
+	if err != nil {
+		return nil, fmt.Errorf("reverse server: %w", err)
+	}
+	if cfg.Limits.MaxConnections == 0 {
+		deps.Logger.Warn("limits.maxConnections is not set: user connections, and the memory slow users can take, are not capped",
+			"streamWindow", cfg.StreamWindow.String())
+	}
+
 	// A plain TCP listener: handleClient wraps each connection in tls.Server
 	// itself so it can drive the handshake under a deadline. Using tls.Listen
 	// here would wrap it a second time.
@@ -150,7 +214,15 @@ func NewServer(cfg *ServerConfig, deps app.Deps) (*Server, error) {
 		clientCap: limits.NewConcurrency(cfg.MaxClients),
 		badClient: logging.NewThrottle(time.Second),
 		live:      make(map[*listen.Listener]struct{}),
+		bindings:  newRegistry(),
+
+		pending:    newPendingSet(cfg.MaxPendingClients),
+		tunnelRate: tunnelRate,
+		refused:    logging.NewThrottle(time.Second),
+
+		livenessTimeout: livenessTimeout,
 	}
+	s.openPublic = func(addr string) (*listen.Listener, error) { return cfg.ListenGuarded(addr, guards, deps.Logger) }
 	s.metrics = metrics.NewConnections(deps.Registry, ServerMode, metrics.ConnectionSources{
 		Accepted:       s.totalAccepted,
 		Active:         s.totalActive,
@@ -165,7 +237,8 @@ func (s *Server) Addr() net.Addr {
 }
 
 // Serve accepts client sessions until ctx ends, then stops and waits for the
-// sessions in flight to finish.
+// sessions in flight to finish. It returns early only if the tunnel listener
+// is closed by something else.
 func (s *Server) Serve(ctx context.Context) error {
 	s.deps.Logger.Info("reverse server", "tunnel", s.Addr().String(), "maxClients", s.cfg.MaxClients)
 	s.deps.Ready.Set(nil)
@@ -177,40 +250,70 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.tunnel.Close()
 	}()
 
+	err := s.acceptClients(ctx, &sessions)
+	sessions.Wait()
+	return err
+}
+
+// acceptClients hands every admissible tunnel connection to its own goroutine
+// until ctx ends.
+func (s *Server) acceptClients(ctx context.Context, sessions *sync.WaitGroup) error {
+	var backoff time.Duration
 	for {
 		raw, err := s.tunnel.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
-				break
+				return nil
 			}
-			s.deps.Logger.Warn("tunnel accept failed", "error", err)
+			if errors.Is(err, net.ErrClosed) {
+				return fmt.Errorf("reverse server: tunnel listener closed unexpectedly: %w", err)
+			}
+			// Most likely out of descriptors, which retrying at once would
+			// turn into a busy loop.
+			backoff = listen.NextAcceptBackoff(backoff)
+			s.refused.Log(s.deps.Logger, slog.LevelWarn, "tunnel accept failed; retrying", "error", err, "retryIn", backoff)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return nil
+			}
 			continue
 		}
-		if !s.clientCap.TryAcquire() {
-			s.deps.Logger.Warn("client rejected: at maxClients", "maxClients", s.cfg.MaxClients, "client", raw.RemoteAddr().String())
+		backoff = 0
+
+		if addr, ok := limits.ClientAddr(raw.RemoteAddr()); ok && !s.tunnelRate.Allow(addr) {
+			s.refused.Log(s.deps.Logger, slog.LevelWarn, "tunnel connection refused by rate limit", "client", addr.String())
 			raw.Close()
 			continue
+		}
+		entry, displaced := s.pending.add(raw)
+		if displaced {
+			s.refused.Log(s.deps.Logger, slog.LevelWarn, "too many unauthenticated tunnel connections; closed one to admit another", "maxPendingClients", s.cfg.MaxPendingClients)
 		}
 		sessions.Add(1)
 		go func() {
 			defer sessions.Done()
-			defer s.clientCap.Release()
-			s.handleClient(ctx, raw)
+			defer s.pending.remove(entry)
+			s.handleClient(ctx, raw, entry)
 		}()
 	}
-	sessions.Wait()
-	return nil
 }
 
 // handleClient runs one client session start to finish: TLS, authenticate,
 // bind the requested public addresses, then multiplex user connections over
 // yamux until the session ends.
-func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
+func (s *Server) handleClient(ctx context.Context, raw net.Conn, entry *pendingConn) {
 	clientAddr := raw.RemoteAddr().String()
-	conn := tls.Server(raw, s.tlsConfig)
+	tracked := &trackedConn{Conn: raw}
+	conn := tls.Server(tracked, s.tlsConfig)
+
+	// Until the session runs there is nothing to drain, so shutdown just cuts
+	// the connection.
+	keep := context.AfterFunc(ctx, func() { raw.Close() })
+	defer keep()
 
 	// One deadline covers the TLS handshake and the client hello together, so
-	// a peer that connects and stalls cannot hold the slot.
+	// a peer that connects and stalls is cut off.
 	_ = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
 	if err := conn.HandshakeContext(ctx); err != nil {
 		s.badClient.Log(s.deps.Logger, slog.LevelWarn, "client tls handshake failed", "client", clientAddr, "error", err)
@@ -225,15 +328,51 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 		conn.Close()
 		return
 	}
-	_ = raw.SetDeadline(time.Time{})
 
-	listeners, results := s.bindAll(hello.Bindings, clientAddr)
-	if err := WriteServerHello(conn, ServerHello{Status: StatusAccepted, Results: results}); err != nil {
-		s.deps.Logger.Warn("failed to send server hello", "client", clientAddr, "error", err)
-		s.closeListeners(listeners)
+	// Claiming addresses can take a while. The client may give up meanwhile and
+	// try again, and must not then find this attempt in its way.
+	_ = raw.SetDeadline(time.Time{})
+	claimCtx, cancel := context.WithTimeout(ctx, s.claimBudget())
+	defer cancel()
+	stopWatching := sync.OnceFunc(tracked.watchPeer(cancel))
+	defer stopWatching()
+
+	// Authenticated: move from the pending set to a session slot. A connection
+	// displaced before it got there is already closed.
+	self := newTenant(clientAddr, tracked)
+	wants := resolveAll(claimCtx, hello.Bindings)
+	if !s.acquireSlot(claimCtx, wants, self) {
+		s.refused.Log(s.deps.Logger, slog.LevelWarn, "client rejected: at maxClients", "maxClients", s.cfg.MaxClients, "client", clientAddr)
+		_ = raw.SetWriteDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
+		_ = WriteServerHello(conn, ServerHello{Status: StatusError})
 		conn.Close()
 		return
 	}
+	defer s.clientCap.Release()
+	if !s.pending.remove(entry) {
+		conn.Close()
+		return
+	}
+
+	listeners, results, err := s.bindAll(claimCtx, hello.Bindings, wants, self)
+	defer s.unbind(listeners, self)
+	stopWatching()
+	if err != nil {
+		// Refusing only some addresses would leave the client running without
+		// them, so let it start over instead.
+		s.deps.Logger.Info("client left, or its addresses stayed contested, before they could be bound", "client", clientAddr, "error", err)
+		raw.Close()
+		return
+	}
+	// The reply gets a deadline of its own, since binding may have used up the
+	// first, so a peer that stops reading cannot hold the session slot.
+	_ = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout.Duration()))
+	if err := WriteServerHello(conn, ServerHello{Status: StatusAccepted, Results: results}); err != nil {
+		s.deps.Logger.Warn("failed to send server hello", "client", clientAddr, "error", err)
+		raw.Close()
+		return
+	}
+	_ = raw.SetDeadline(time.Time{})
 	bound := countBound(results)
 	if bound == 0 {
 		s.deps.Logger.Warn("no requested address could be bound; dropping client", "client", clientAddr)
@@ -241,23 +380,40 @@ func (s *Server) handleClient(ctx context.Context, raw net.Conn) {
 		return
 	}
 
-	session, err := yamux.Server(conn, sessionConfig(logWriter{s.deps.Logger}))
+	session, err := yamux.Server(conn, sessionConfig(logWriter{s.deps.Logger}, s.cfg.StreamWindow))
 	if err != nil {
 		s.deps.Logger.Warn("failed to start session", "client", clientAddr, "error", err)
-		s.closeListeners(listeners)
 		conn.Close()
 		return
 	}
+	self.establish(session)
+	keep()
 	s.clients.Add(1)
 	s.deps.Logger.Info("client connected", "client", clientAddr, "bound", bound, "requested", len(hello.Bindings))
 
-	s.runSession(ctx, session, listeners, clientAddr)
+	s.runSession(ctx, session, listeners, self)
 
 	s.clients.Add(-1)
-	s.closeListeners(listeners)
 	session.Close()
 	conn.Close()
 	s.deps.Logger.Info("client disconnected", "client", clientAddr)
+}
+
+// claimBudget bounds how long one hello may wait for the sessions in its way:
+// long enough for one to finish its handshake and then fail its liveness check,
+// with room to spare.
+func (s *Server) claimBudget() time.Duration {
+	return s.cfg.HandshakeTimeout.Duration() + 4*s.livenessTimeout
+}
+
+// acquireSlot takes a session slot. When none is free, the slot may be held by
+// this very client's previous session, which lost its network without a FIN, so
+// sessions that hold the wanted addresses and no longer answer are closed first.
+func (s *Server) acquireSlot(ctx context.Context, wants []*want, self *tenant) bool {
+	if s.clientCap.TryAcquire() {
+		return true
+	}
+	return s.displaceDead(ctx, wants, self) && s.clientCap.Acquire(ctx) == nil
 }
 
 // boundListener pairs a bound public listener with the id the client gave the
@@ -268,36 +424,48 @@ type boundListener struct {
 }
 
 // bindAll tries to open every requested public address and returns the
-// listeners that succeeded alongside a result for every request in order.
-func (s *Server) bindAll(bindings []Binding, clientAddr string) ([]boundListener, []BindResult) {
-	results := make([]BindResult, len(bindings))
+// listeners that succeeded alongside a result for every request in order. An
+// error means ctx ended before the addresses could be claimed; some listeners
+// may still be returned with it, for the caller to close.
+func (s *Server) bindAll(ctx context.Context, bindings []Binding, wants []*want, self *tenant) ([]boundListener, []BindResult, error) {
+	if err := s.claimAll(ctx, wants, self); err != nil {
+		return nil, nil, err
+	}
+	results := make([]BindResult, len(wants))
 	var bound []boundListener
-	for i, b := range bindings {
-		l, err := s.cfg.Listen(b.PublicAddr, s.deps.Logger)
+	for i, w := range wants {
+		var l *listen.Listener
+		err := w.err
+		if err == nil {
+			l, err = s.open(w, self)
+		}
 		if err != nil {
 			results[i] = BindResult{OK: false, Message: bindFailureMessage(err)}
-			s.deps.Logger.Warn("could not bind requested address", "client", clientAddr, "address", b.PublicAddr, "error", err)
+			s.deps.Logger.Warn("could not bind requested address", "client", self.client, "address", bindings[i].PublicAddr, "error", err)
 			continue
 		}
 		results[i] = BindResult{OK: true}
 		bound = append(bound, boundListener{id: uint16(i), listener: l})
 	}
-	return bound, results
+	return bound, results, ctx.Err()
 }
 
 // runSession serves every bound public listener, opening a stream to the
 // client for each user connection, until the session closes or ctx ends.
-func (s *Server) runSession(ctx context.Context, session *yamux.Session, listeners []boundListener, clientAddr string) {
+func (s *Server) runSession(ctx context.Context, session *yamux.Session, listeners []boundListener, self *tenant) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// End the session's serving when yamux reports the peer has gone.
+	// End the session's serving when yamux reports the peer has gone, and give
+	// its addresses back at once rather than after the drain, so the client can
+	// have them again as soon as it reconnects.
 	go func() {
 		select {
 		case <-session.CloseChan():
-			cancel()
 		case <-sessionCtx.Done():
 		}
+		cancel()
+		s.unbind(listeners, self)
 	}()
 
 	s.trackListeners(listeners, true)
@@ -308,7 +476,7 @@ func (s *Server) runSession(ctx context.Context, session *yamux.Session, listene
 		loops.Add(1)
 		go func(bl boundListener) {
 			defer loops.Done()
-			handler := s.streamHandler(session, bl.id, clientAddr)
+			handler := s.streamHandler(session, bl.id)
 			// A public listener's Serve returns when sessionCtx ends.
 			_ = bl.listener.Serve(sessionCtx, handler)
 		}(bl)
@@ -318,7 +486,7 @@ func (s *Server) runSession(ctx context.Context, session *yamux.Session, listene
 
 // streamHandler returns the per-user-connection handler for one binding: open
 // a stream, tag it with the binding id, and relay.
-func (s *Server) streamHandler(session *yamux.Session, bindingID uint16, clientAddr string) listen.Handler {
+func (s *Server) streamHandler(session *yamux.Session, bindingID uint16) listen.Handler {
 	return func(ctx context.Context, user net.Conn) {
 		stream, err := session.OpenStream()
 		if err != nil {
@@ -388,10 +556,13 @@ func (s *Server) totalActive() int {
 	return total
 }
 
-func (s *Server) closeListeners(listeners []boundListener) {
+// unbind closes a session's public listeners and only then frees its
+// addresses. It is safe to call more than once.
+func (s *Server) unbind(listeners []boundListener, self *tenant) {
 	for _, bl := range listeners {
 		bl.listener.Close()
 	}
+	s.bindings.release(self)
 }
 
 // countBound counts the successful results.

@@ -16,6 +16,7 @@ import (
 	"github.com/devarashs/sluice/internal/backoff"
 	"github.com/devarashs/sluice/internal/certs"
 	"github.com/devarashs/sluice/internal/config"
+	"github.com/devarashs/sluice/internal/limits"
 	"github.com/devarashs/sluice/internal/logging"
 	"github.com/devarashs/sluice/internal/metrics"
 	"github.com/devarashs/sluice/internal/relay"
@@ -53,6 +54,11 @@ type ClientConfig struct {
 	InsecureSkipVerify bool `json:"insecureSkipVerify"`
 	// Bindings are the public-to-local mappings this client requests.
 	Bindings []ClientBinding `json:"bindings"`
+	// StreamWindow is how much one tunnelled connection may have in flight
+	// towards this end, and so how much memory it can take here while its
+	// local reader is slow. Default 1MiB, from 256KiB to 64MiB. The two ends
+	// may differ.
+	StreamWindow config.ByteSize `json:"streamWindow"`
 
 	// ReconnectMinBackoff and ReconnectMaxBackoff bound the wait between
 	// reconnect attempts. Defaults 1s and 1m.
@@ -109,6 +115,9 @@ func (c *ClientConfig) Validate() error {
 		}
 		seen[b.PublicAddr] = struct{}{}
 	}
+	if err := validateStreamWindow(&c.StreamWindow); err != nil {
+		return err
+	}
 	if c.ReconnectMinBackoff == 0 {
 		c.ReconnectMinBackoff = config.Duration(DefaultReconnectMinBackoff)
 	}
@@ -142,6 +151,11 @@ type Client struct {
 	backoff     *backoff.Backoff
 	unreachable *logging.Throttle
 
+	// streams caps the tunnelled connections handled at once, over the life of
+	// the client rather than per session.
+	streams *limits.Concurrency
+	atCap   *logging.Throttle
+
 	accepted atomic.Uint64 // streams accepted from the server over the client's life
 	active   atomic.Int64  // tunnelled connections in flight
 }
@@ -153,6 +167,10 @@ func NewClient(cfg *ClientConfig, deps app.Deps) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Limits.PerClient.Enabled() {
+		// Not an error, so that a configuration that loaded before still does.
+		deps.Logger.Warn("limits.perClient has no effect on a reverse client, which does not see user addresses; set it on the reverse server")
+	}
 	c := &Client{
 		cfg:         cfg,
 		deps:        deps,
@@ -161,6 +179,8 @@ func NewClient(cfg *ClientConfig, deps app.Deps) (*Client, error) {
 		localDialer: &net.Dialer{Timeout: cfg.DialTimeout.Duration()},
 		backoff:     backoff.New(cfg.ReconnectMinBackoff.Duration(), cfg.ReconnectMaxBackoff.Duration(), 2),
 		unreachable: logging.NewThrottle(time.Second),
+		streams:     limits.NewConcurrency(cfg.Limits.MaxConnections),
+		atCap:       logging.NewThrottle(time.Second),
 	}
 	c.metrics = metrics.NewConnections(deps.Registry, ClientMode, metrics.ConnectionSources{
 		Accepted:       func() uint64 { return c.accepted.Load() },
@@ -241,7 +261,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		return errors.New("server bound none of the requested addresses")
 	}
 
-	session, err := yamux.Client(conn, sessionConfig(logWriter{c.deps.Logger}))
+	session, err := yamux.Client(conn, sessionConfig(logWriter{c.deps.Logger}, c.cfg.StreamWindow))
 	if err != nil {
 		conn.Close()
 		return fmt.Errorf("start session: %w", err)
@@ -287,7 +307,17 @@ func (c *Client) serveStreams(ctx context.Context, session *yamux.Session) error
 			}
 			return fmt.Errorf("accept stream: %w", err)
 		}
-		go c.handleStream(ctx, stream)
+		// Refuse rather than wait: a stream left unaccepted would make the
+		// server give up on the whole session.
+		if !c.streams.TryAcquire() {
+			c.atCap.Log(c.deps.Logger, slog.LevelWarn, "connection refused: at limits.maxConnections", "maxConnections", c.streams.Limit())
+			stream.Close()
+			continue
+		}
+		go func() {
+			defer c.streams.Release()
+			c.handleStream(ctx, stream)
+		}()
 	}
 }
 
