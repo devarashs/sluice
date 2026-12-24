@@ -19,7 +19,6 @@ import (
 	"github.com/devarashs/sluice/internal/limits"
 	"github.com/devarashs/sluice/internal/logging"
 	"github.com/devarashs/sluice/internal/metrics"
-	"github.com/devarashs/sluice/internal/relay"
 	"github.com/devarashs/sluice/internal/serving"
 )
 
@@ -261,7 +260,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		return errors.New("server bound none of the requested addresses")
 	}
 
-	session, err := yamux.Client(conn, sessionConfig(logWriter{c.deps.Logger}, c.cfg.StreamWindow))
+	session, err := newTunnel(conn, sessionConfig(logWriter{c.deps.Logger}, c.cfg.StreamWindow), yamux.Client)
 	if err != nil {
 		conn.Close()
 		return fmt.Errorf("start session: %w", err)
@@ -294,13 +293,10 @@ func (c *Client) reportBindings(results []BindResult) int {
 }
 
 // serveStreams accepts streams until the session ends or ctx is cancelled.
-func (c *Client) serveStreams(ctx context.Context, session *yamux.Session) error {
-	go func() {
-		<-ctx.Done()
-		session.Close()
-	}()
+func (c *Client) serveStreams(ctx context.Context, session *tunnel) error {
+	defer context.AfterFunc(ctx, func() { session.Close() })()
 	for {
-		stream, err := session.AcceptStream()
+		stream, err := session.accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -311,7 +307,7 @@ func (c *Client) serveStreams(ctx context.Context, session *yamux.Session) error
 		// server give up on the whole session.
 		if !c.streams.TryAcquire() {
 			c.atCap.Log(c.deps.Logger, slog.LevelWarn, "connection refused: at limits.maxConnections", "maxConnections", c.streams.Limit())
-			stream.Close()
+			stream.reset()
 			continue
 		}
 		go func() {
@@ -323,11 +319,12 @@ func (c *Client) serveStreams(ctx context.Context, session *yamux.Session) error
 
 // handleStream reads the binding id, dials that binding's local target, and
 // relays. The stream is closed by the relay.
-func (c *Client) handleStream(ctx context.Context, stream *yamux.Stream) {
+func (c *Client) handleStream(ctx context.Context, stream *tunnelStream) {
+	_ = stream.SetReadDeadline(time.Now().Add(c.cfg.DialTimeout.Duration())) // the relay clears it
 	id, err := ReadStreamHeader(stream, len(c.cfg.Bindings))
 	if err != nil {
 		c.deps.Logger.Warn("bad stream header", "error", err)
-		stream.Close()
+		stream.reset()
 		return
 	}
 	target := c.cfg.Bindings[id].TargetAddr
@@ -336,14 +333,14 @@ func (c *Client) handleStream(ctx context.Context, stream *yamux.Stream) {
 	if err != nil {
 		c.metrics.DialFailed()
 		c.unreachable.Log(c.deps.Logger, slog.LevelWarn, "local target unreachable", "target", target, "error", err)
-		stream.Close()
+		stream.reset()
 		return
 	}
 
 	c.accepted.Add(1)
 	c.active.Add(1)
 	defer c.active.Add(-1)
-	result := relay.Pipe(ctx, stream, local, c.cfg.RelayOptions())
+	result := stream.relay(ctx, local, true, c.cfg.RelayOptions())
 	c.metrics.RecordRelay(result)
 }
 
