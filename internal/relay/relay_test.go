@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -380,28 +382,92 @@ func slowReader(conn net.Conn, want int, piece int, pause time.Duration) ([]byte
 	return data, nil
 }
 
-func TestPokesDuringSlowTransferKeepDataIntact(t *testing.T) {
+// TestPokesKeepDataIntact interrupts a transfer in both directions the way the
+// watchdog does, only far more often and without leaving it to timing whether a
+// poke lands in the middle. Nothing may be lost, repeated or reordered.
+func TestPokesKeepDataIntact(t *testing.T) {
 	for kind, newPair := range pairKinds {
 		t.Run(kind, func(t *testing.T) {
-			const idle = 100 * time.Millisecond
+			left, relayA := newPair(t)
+			relayB, right := newPair(t)
+			results := make(chan Result, 1)
+			go func() { results <- Pipe(context.Background(), relayA, relayB, Options{}) }()
+
+			stop := make(chan struct{})
+			poked := make(chan int, 1)
+			go func() {
+				ticker := time.NewTicker(time.Millisecond)
+				defer ticker.Stop()
+				for count := 0; ; count++ {
+					select {
+					case <-stop:
+						poked <- count
+						return
+					case <-ticker.C:
+						relayA.SetReadDeadline(time.Now())
+						relayB.SetReadDeadline(time.Now())
+					}
+				}
+			}()
+
+			deadline := time.Now().Add(60 * time.Second)
+			left.SetDeadline(deadline)
+			right.SetDeadline(deadline)
+			up, down := randomBytes(t, 2<<20), randomBytes(t, 2<<20)
+			go left.Write(up)
+			go right.Write(down)
+			gotDown := readInBackground(func() ([]byte, error) { return slowReader(left, len(down), 16*1024, time.Millisecond) })
+			gotUp := readInBackground(func() ([]byte, error) { return slowReader(right, len(up), 16*1024, time.Millisecond) })
+			for direction, transfer := range map[string]struct {
+				got  readOutcome
+				want []byte
+			}{"up": {<-gotUp, up}, "down": {<-gotDown, down}} {
+				if transfer.got.err != nil || !bytes.Equal(transfer.got.data, transfer.want) {
+					t.Errorf("%s: received %d of %d bytes, equal so far = %v, err = %v", direction, len(transfer.got.data),
+						len(transfer.want), bytes.HasPrefix(transfer.want, transfer.got.data), transfer.got.err)
+				}
+			}
+			close(stop)
+			if count := <-poked; count < 20 {
+				t.Errorf("only %d pokes during the transfer", count)
+			}
+
+			closeForWriting(t, left)
+			closeForWriting(t, right)
+			result := awaitResult(t, results, 5*time.Second)
+			if result.BytesAToB != int64(len(up)) || result.BytesBToA != int64(len(down)) {
+				t.Errorf("result = %+v, want %d bytes each way", result, len(up))
+			}
+			// Unlike a socket, a net.Pipe whose far end has closed refuses to
+			// have its deadline cleared after the last poke.
+			if result.Err != nil && !(kind == "pipe" && errors.Is(result.Err, io.ErrClosedPipe)) {
+				t.Errorf("Err = %v, want nil", result.Err)
+			}
+		})
+	}
+}
+
+// TestSlowConsumerIsNotIdle has the watchdog itself judge a consumer that is
+// slow but keeps reading. On the splice path a chunk takes longer than the idle
+// interval here, so the watchdog pokes in the middle of one. The relay gives up
+// only when a single write has been stuck for about two intervals. Kernels let
+// a blocked writer continue in steps of many reads, not after each one, so the
+// interval has to be long compared with those steps, also on a busy machine.
+func TestSlowConsumerIsNotIdle(t *testing.T) {
+	for kind, newPair := range pairKinds {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			const idle = 700 * time.Millisecond
 			left, right, results, _ := relayed(t, newPair, Options{IdleTimeout: idle})
 			payload := randomBytes(t, 2<<20)
-
-			// The consumer drains about 1.6MB/s, so on the splice path a chunk
-			// takes longer than the idle interval and the watchdog pokes the
-			// relay many times mid-transfer; each individual read frees the
-			// blocked write within a tenth of the grace, even under the race
-			// detector. The relay must neither lose bytes nor give up.
-			outcome := readInBackground(func() ([]byte, error) { return slowReader(right, len(payload), 16*1024, 10*time.Millisecond) })
+			outcome := readInBackground(func() ([]byte, error) { return slowReader(right, len(payload), 8*1024, 20*time.Millisecond) })
 			if _, err := left.Write(payload); err != nil {
 				t.Fatal(err)
 			}
 			received := <-outcome
-			if received.err != nil {
-				t.Fatalf("consumer stopped early after %d bytes: %v", len(received.data), received.err)
-			}
-			if !bytes.Equal(received.data, payload) {
-				t.Fatalf("payload corrupted in transit (%d bytes)", len(received.data))
+			if received.err != nil || !bytes.Equal(received.data, payload) {
+				t.Fatalf("received %d of %d bytes, equal so far = %v, err = %v", len(received.data), len(payload),
+					bytes.HasPrefix(payload, received.data), received.err)
 			}
 
 			closeForWriting(t, left)
@@ -480,5 +546,40 @@ func TestNegativeOptionsMeanDefaults(t *testing.T) {
 	right.Close()
 	if result := awaitResult(t, results, 5*time.Second); result.Err != nil {
 		t.Fatalf("Err = %v after both ends closed, want nil", result.Err)
+	}
+}
+
+// failingConn reports one error from Read, then the end of the stream, which is
+// how a socket behaves once the kernel has given up on its peer.
+type failingConn struct {
+	net.Conn
+	err  error
+	read bool
+}
+
+func (c *failingConn) Read(p []byte) (int, error) {
+	if c.read {
+		return 0, io.EOF
+	}
+	c.read = true
+	return 0, c.err
+}
+
+// TestConnectionTimeoutIsNotAPoke covers ETIMEDOUT, which TCP reports when a
+// peer stops acknowledging. The net package counts it as a timeout, like an
+// expired deadline, but the connection is dead.
+func TestConnectionTimeoutIsNotAPoke(t *testing.T) {
+	_, relayA := tcpPair(t)
+	relayB, _ := tcpPair(t)
+	lost := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ETIMEDOUT)}
+	if !lost.Timeout() {
+		t.Skip("ETIMEDOUT is not a timeout on this platform")
+	}
+	results := make(chan Result, 1)
+	go func() {
+		results <- Pipe(context.Background(), &failingConn{Conn: relayA, err: lost}, relayB, Options{})
+	}()
+	if result := awaitResult(t, results, 2*time.Second); !errors.Is(result.Err, syscall.ETIMEDOUT) {
+		t.Fatalf("Err = %v, want the connection's timeout", result.Err)
 	}
 }
