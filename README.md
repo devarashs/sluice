@@ -183,7 +183,8 @@ A connection keeps its TCP behaviour through the tunnel: either side can end its
 half and still receive the rest, and a connection that breaks off is reset at
 the other end rather than closed as if it were complete. This needs the server
 and the client both newer than v0.1.0, which closes the whole connection as soon
-as one side is done.
+as one side is done. The reset follows the failure by one second, so a very slow reader
+can lose the end of a reply that the target had completed before it reset.
 
 Two optional server settings bound what the tunnel port spends on peers that
 have not presented the token yet; `maxClients` counts only clients that have.
