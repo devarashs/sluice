@@ -65,7 +65,9 @@ beside the code it applies to.
     backlog; it is an addition, not a redesign.
 - **Dependencies.** `hashicorp/yamux`, `prometheus/client_golang`,
   `golang.org/x/sys`, `golang.org/x/time`, `hashicorp/golang-lru/v2`. Nothing
-  else without a reason written here first.
+  else without a reason written here first. Tests also use
+  `pires/go-proxyproto`, so that the PROXY protocol encoder is checked by a
+  parser written by someone else; it is not in the binary.
 - **Verification.** Integration tests run on real loopback listeners. CI runs
   them on ubuntu-latest, which is the Linux verification. arm64 binaries are
   cross-compiled and unverified.

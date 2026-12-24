@@ -37,6 +37,7 @@ race: ## Run the tests under the race detector (needs cgo)
 FUZZTIME ?= 30s
 FUZZ_TARGETS := \
 	internal/config:FuzzDecode \
+	internal/proxyproto:FuzzHeader \
 	internal/reverse:FuzzReadClientHello \
 	internal/reverse:FuzzReadServerHello
 

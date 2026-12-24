@@ -23,6 +23,7 @@ import (
 	"github.com/devarashs/sluice/internal/listen"
 	"github.com/devarashs/sluice/internal/logging"
 	"github.com/devarashs/sluice/internal/metrics"
+	"github.com/devarashs/sluice/internal/proxyproto"
 	"github.com/devarashs/sluice/internal/serving"
 )
 
@@ -41,6 +42,11 @@ type ReceiverConfig struct {
 	ListenAddr string `json:"listenAddr"`
 	// TargetAddr is where every decrypted connection is delivered.
 	TargetAddr string `json:"targetAddr"`
+	// ProxyProtocol, when "v2", starts every connection to the target with a
+	// PROXY protocol header naming the host that connected to this receiver.
+	// When that is an entry, clients behind it are not known here. The target
+	// must expect the header.
+	ProxyProtocol proxyproto.Version `json:"proxyProtocol"`
 	// CertFile and KeyFile hold the receiver's certificate. When neither
 	// exists a pair is generated. Defaults receiver.crt and receiver.key.
 	CertFile string `json:"certFile"`
@@ -73,6 +79,9 @@ func (c *ReceiverConfig) Validate() error {
 		return err
 	}
 	if err := config.DialAddr("targetAddr", c.TargetAddr); err != nil {
+		return err
+	}
+	if err := c.ProxyProtocol.Validate("proxyProtocol"); err != nil {
 		return err
 	}
 	if c.CertFile == "" {
@@ -172,6 +181,13 @@ func (r *Receiver) handle(ctx context.Context, raw net.Conn) {
 	if err != nil {
 		r.metrics.DialFailed()
 		r.unreachable.Log(r.deps.Logger, slog.LevelWarn, "target unreachable", "target", r.cfg.TargetAddr, "error", err)
+		conn.Close()
+		return
+	}
+	if err := r.cfg.ProxyProtocol.Send(target, raw, r.cfg.DialTimeout.Duration()); err != nil {
+		r.metrics.DialFailed()
+		r.unreachable.Log(r.deps.Logger, slog.LevelWarn, "could not send header to target", "target", r.cfg.TargetAddr, "error", err)
+		target.Close()
 		conn.Close()
 		return
 	}

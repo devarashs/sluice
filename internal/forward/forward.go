@@ -20,6 +20,7 @@ import (
 	"github.com/devarashs/sluice/internal/listen"
 	"github.com/devarashs/sluice/internal/logging"
 	"github.com/devarashs/sluice/internal/metrics"
+	"github.com/devarashs/sluice/internal/proxyproto"
 	"github.com/devarashs/sluice/internal/serving"
 )
 
@@ -35,6 +36,9 @@ type Config struct {
 	ListenAddr string `json:"listenAddr"`
 	// TargetAddr is where every accepted connection is forwarded.
 	TargetAddr string `json:"targetAddr"`
+	// ProxyProtocol, when "v2", starts every connection to the target with a
+	// PROXY protocol header naming the client. The target must expect it.
+	ProxyProtocol proxyproto.Version `json:"proxyProtocol"`
 }
 
 // Validate applies defaults and checks every field, including the shared
@@ -49,7 +53,10 @@ func (c *Config) Validate() error {
 	if err := config.ListenAddr("listenAddr", c.ListenAddr); err != nil {
 		return err
 	}
-	return config.DialAddr("targetAddr", c.TargetAddr)
+	if err := config.DialAddr("targetAddr", c.TargetAddr); err != nil {
+		return err
+	}
+	return c.ProxyProtocol.Validate("proxyProtocol")
 }
 
 // Forwarder is a bound `sluice forward` instance.
@@ -105,6 +112,13 @@ func (f *Forwarder) handle(ctx context.Context, client net.Conn) {
 	if err != nil {
 		f.metrics.DialFailed()
 		f.unreachable.Log(f.deps.Logger, slog.LevelWarn, "target unreachable", "target", f.cfg.TargetAddr, "error", err)
+		client.Close()
+		return
+	}
+	if err := f.cfg.ProxyProtocol.Send(target, client, f.cfg.DialTimeout.Duration()); err != nil {
+		f.metrics.DialFailed()
+		f.unreachable.Log(f.deps.Logger, slog.LevelWarn, "could not send header to target", "target", f.cfg.TargetAddr, "error", err)
+		target.Close()
 		client.Close()
 		return
 	}
