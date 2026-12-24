@@ -53,10 +53,11 @@ ProtectHome=yes
 PrivateTmp=yes
 
 # The number that caps how many connections one instance can hold. On Linux a
-# connection costs six descriptors in forward, two in the tls modes, and one
-# at each end of a reverse tunnel, so this allows about 170000 forwarded
-# connections. Keep it above that cost times the config's
-# limits.maxConnections; docs/tuning.md says how to go higher.
+# forwarded connection costs two descriptors while idle and six while it moves
+# data both ways, the tls modes cost two, and each end of a reverse tunnel one.
+# This allows about 170000 forwarded connections even if all are busy. Keep it
+# above that cost times the config's limits.maxConnections; docs/tuning.md says
+# how to go higher.
 LimitNOFILE=1048576
 
 Restart=on-failure

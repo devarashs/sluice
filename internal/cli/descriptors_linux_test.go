@@ -70,7 +70,7 @@ func TestDescriptorsPerConnection(t *testing.T) {
 		addr  string
 		costs []cost
 	}{
-		{"forward", forwardAddr, []cost{{"forward", forward, 2, process.DescriptorsPerForward - 2}}},
+		{"forward", forwardAddr, []cost{{"forward", forward, process.DescriptorsPerIdleForward, 0}}},
 		{"tls", entryAddr, []cost{{"tls entry", entry, 2, 0}, {"tls receiver", receiver, 2, 0}}},
 		{"reverse", publicAddr, []cost{{"reverse server", server, 1, 0}, {"reverse client", client, 1, 0}}},
 	}
@@ -89,11 +89,66 @@ func TestDescriptorsPerConnection(t *testing.T) {
 					pipes:   before[i].pipes + connections*cost.pipes,
 				}
 				var got descriptors
-				if !eventually(func() bool { got = cost.process.descriptors(t); return got == want }) {
+				if !eventually(func() bool { cost.process.collect(t); got = cost.process.descriptors(t); return got == want }) {
 					t.Errorf("%s with %d idle connections: %+v, started from %+v, want %+v", cost.name, connections, got, before[i], want)
 				}
 			}
 		})
+	}
+}
+
+// TestDescriptorsPerBusyForward fills connections until nobody reads in either
+// direction, so both are stuck mid-transfer, which is when a forwarded
+// connection costs the most.
+func TestDescriptorsPerBusyForward(t *testing.T) {
+	const connections = 10
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go flood(conn)
+		}
+	}()
+
+	addr := freeAddrs(t, 2)
+	forward := startSluice(t, t.TempDir(), addr[1], "forward", []string{"forward"}, map[string]any{
+		"listenAddr": addr[0], "targetAddr": listener.Addr().String(),
+	})
+	before := forward.descriptors(t)
+	for range connections {
+		conn, err := net.DialTimeout("tcp", addr[0], 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		go flood(conn)
+	}
+
+	want := descriptors{
+		sockets: before.sockets + connections*2,
+		pipes:   before.pipes + connections*(process.DescriptorsPerBusyForward-2),
+	}
+	var got descriptors
+	if !eventually(func() bool { forward.collect(t); got = forward.descriptors(t); return got == want }) {
+		t.Errorf("%d busy connections: %+v, started from %+v, want %+v", connections, got, before, want)
+	}
+}
+
+// flood writes to conn, and never reads, until conn is closed.
+func flood(conn net.Conn) {
+	defer conn.Close()
+	data := make([]byte, 64<<10)
+	for {
+		if _, err := conn.Write(data); err != nil {
+			return
+		}
 	}
 }
 
@@ -103,7 +158,24 @@ type descriptors struct {
 }
 
 type sluiceProcess struct {
-	pid int
+	pid   int
+	admin string
+}
+
+// collect makes the process run a garbage collection. Go keeps used pipes in a
+// pool that only collections empty, and the test is about what connections
+// hold, not about what the pool still has from opening them.
+func (p *sluiceProcess) collect(t *testing.T) {
+	t.Helper()
+	client := http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	response, err := client.Get("http://" + p.admin + "/debug/pprof/heap?gc=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (p *sluiceProcess) descriptors(t *testing.T) descriptors {
@@ -178,7 +250,7 @@ func startSluice(t *testing.T, dir, admin, name string, command []string, cfg ma
 	if !ready {
 		t.Fatalf("%s did not become ready", name)
 	}
-	return &sluiceProcess{pid: cmd.Process.Pid}
+	return &sluiceProcess{pid: cmd.Process.Pid, admin: admin}
 }
 
 // openIdle opens a connection, proves it reaches the target and back, and

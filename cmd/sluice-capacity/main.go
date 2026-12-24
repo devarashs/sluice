@@ -124,6 +124,10 @@ func measure(conns int, settle time.Duration) (cost, error) {
 	time.Sleep(settle)
 
 	heap, stacks := memoryInUse()
+	// Go drops pooled splice pipes over two collections and closes them shortly
+	// after. They are left over from opening the connections, not held by them.
+	runtime.GC()
+	time.Sleep(100 * time.Millisecond)
 	result := cost{conns: conns, heap: heap - heapBefore, stacks: stacks - stacksBefore, descriptors: -1}
 	if descriptorsBefore >= 0 {
 		result.descriptors = openDescriptors() - descriptorsBefore - 2*int64(conns)

@@ -23,7 +23,6 @@ import (
 	"github.com/devarashs/sluice/internal/listen"
 	"github.com/devarashs/sluice/internal/logging"
 	"github.com/devarashs/sluice/internal/metrics"
-	"github.com/devarashs/sluice/internal/relay"
 	"github.com/devarashs/sluice/internal/serving"
 )
 
@@ -177,8 +176,7 @@ func (r *Receiver) handle(ctx context.Context, raw net.Conn) {
 		return
 	}
 
-	result := relay.Pipe(ctx, conn, target, r.cfg.RelayOptions())
-	r.metrics.RecordRelay(result)
+	result := r.metrics.Relay(ctx, conn, target, r.cfg.RelayOptions())
 	if result.Err != nil && metrics.RelayCause(result.Err) == metrics.CauseError {
 		r.deps.Logger.Debug("relay ended with error", "client", raw.RemoteAddr().String(), "error", result.Err)
 	}

@@ -190,3 +190,68 @@ func BenchmarkForwardConnectionSetupParallel(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkForwardThroughputManyConnections moves bulk data through the
+// forward mode on many connections at once, so it includes the cost of
+// everything they share, such as the metrics.
+func BenchmarkForwardThroughputManyConnections(b *testing.B) {
+	addr := startForward(b, discardServer(b))
+	const chunk = 128 * 1024
+	b.SetBytes(chunk)
+	b.SetParallelism(8)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			b.Error(err)
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, chunk)
+		for pb.Next() {
+			if _, err := conn.Write(buf); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}
+
+// BenchmarkForwardRoundTrip sends a small request and waits for a reply of the
+// same size, over and over on one connection. The relay goes back to waiting
+// between messages, so this shows what waiting costs.
+func BenchmarkForwardRoundTrip(b *testing.B) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}()
+		}
+	}()
+
+	conn, err := net.Dial("tcp", startForward(b, listener.Addr().String()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer conn.Close()
+	message := make([]byte, 64)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := conn.Write(message); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.ReadFull(conn, message); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

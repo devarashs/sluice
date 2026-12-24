@@ -1,0 +1,56 @@
+# Compare relay performance before and after a pull request that touches it.
+# Both versions run the same benchmarks in one job on one machine, in
+# alternating order, so drift on a shared runner hits both alike. It reports;
+# it does not gate, because runners are too noisy for a threshold.
+name: Relay benchmark
+
+on:
+  pull_request:
+    paths:
+      - internal/relay/**
+      - internal/bench/**
+      - .github/workflows/bench.yml
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Before and after
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Build both versions
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --depth=1 origin "$BASE"
+          git worktree add --detach ../before "$BASE"
+          # The same benchmarks on both sides, even when this change adds some.
+          cp internal/bench/*.go ../before/internal/bench/
+          go test -c -o /tmp/bench-after ./internal/bench
+          (cd ../before && go test -c -o /tmp/bench-before ./internal/bench)
+
+      - name: Run them in turn
+        run: |
+          run() {
+            "/tmp/bench-$1" -test.run='^$' -test.benchmem -test.benchtime=1s \
+              -test.bench='Throughput|RoundTrip' >> "/tmp/$1.txt"
+          }
+          for i in $(seq 20); do
+            if [ $((i % 2)) = 0 ]; then run before; run after; else run after; run before; fi
+          done
+
+      - name: Compare
+        run: |
+          go run golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce before=/tmp/before.txt after=/tmp/after.txt | tee /tmp/compare.txt
+          { echo '```'; cat /tmp/compare.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -h ^Benchmark /tmp/before.txt | sed 's/^/before /' | sort
+          grep -h ^Benchmark /tmp/after.txt | sed 's/^/after /' | sort

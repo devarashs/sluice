@@ -5,17 +5,18 @@
 // Capacity is decided by what one relayed connection costs, so the package is
 // built around two facts. On Linux, a copy between two *net.TCPConn goes
 // through splice(2) and holds no user-space buffer at all; every other pair
-// copies through one small pooled buffer per direction.
+// copies through one small pooled buffer per direction. A spliced direction
+// also holds no pipe while it waits for data; see splicer.
 //
 // The idle timeout is judged for the relay as a whole, not per direction, so
 // a download with a silent upload side is never cut off. A watchdog keeps an
-// activity clock that the buffered path advances on every write. Because a
-// spliced copy cannot report progress while it runs, the watchdog does not
-// trust the clock when it looks stale: it pokes both copy loops by expiring
-// their read deadlines, which makes them return and publish whatever moved,
-// and only then decides. A direction that is stuck in a write for a whole
-// interval cannot answer the poke, and that is exactly a peer that has
-// stopped draining, so it is judged idle too.
+// activity clock that the buffered path advances on every write and the spliced
+// path after every chunk. Because a spliced chunk cannot report progress while
+// a slow peer drains it, the watchdog does not trust the clock when it looks
+// stale: it pokes both copy loops by expiring their read deadlines, which makes
+// them return and publish whatever moved, and only then decides. A direction
+// that is stuck in a write for a whole interval cannot answer the poke, and that
+// is exactly a peer that has stopped draining, so it is judged idle too.
 package relay
 
 import (
@@ -58,6 +59,11 @@ type Options struct {
 	// BufferSize is the per-direction copy buffer for pairs that cannot
 	// splice. Zero means DefaultBufferSize. Spliced pairs use no buffer.
 	BufferSize int
+	// CountAToB and CountBToA, when set, are called with every number of bytes
+	// moved in that direction, as it moves, so a long relay can be measured
+	// while it runs. The calls add up to the totals in Result. They come from
+	// the copying goroutines and must be quick and safe for concurrent use.
+	CountAToB, CountBToA func(n int64)
 }
 
 // Result reports what a finished relay moved and why it stopped.
@@ -106,11 +112,11 @@ func Pipe(ctx context.Context, a, b net.Conn, opts Options) Result {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		r.copy(&r.bytesAToB, b, a)
+		r.copy(progress{r, &r.bytesAToB, opts.CountAToB}, b, a)
 	}()
 	go func() {
 		defer wg.Done()
-		r.copy(&r.bytesBToA, a, b)
+		r.copy(progress{r, &r.bytesBToA, opts.CountBToA}, a, b)
 	}()
 	finished := make(chan struct{})
 	go func() {
@@ -235,35 +241,39 @@ func abort(c net.Conn) {
 }
 
 // copy moves bytes from src to dst until src reaches EOF or an error occurs,
-// adding what it moved to counter and answering watchdog pokes on the way.
-func (r *relayRun) copy(counter *atomic.Int64, dst, src net.Conn) {
+// adding what it moved to moved and answering watchdog pokes on the way.
+func (r *relayRun) copy(moved progress, dst, src net.Conn) {
 	defer r.running.Add(-1)
 
 	zeroCopy := canSplice(dst, src)
+	var spliced *splicer
 	var buffer []byte
 	var sink io.Writer
-	if !zeroCopy {
+	if zeroCopy {
+		var err error
+		if spliced, err = newSplicer(dst, src); err != nil {
+			r.fail(err)
+			return
+		}
+	} else {
 		buffer = getBuffer(r.opts.BufferSize)
 		defer putBuffer(buffer)
-		sink = countingWriter{dst: dst, counter: counter, run: r}
+		sink = countingWriter{dst: dst, moved: moved}
 	}
 
 	for {
 		var err error
 		if zeroCopy {
-			copied, copyErr := io.CopyN(dst, src, spliceChunk)
-			if copied > 0 {
-				counter.Add(copied)
-				r.markActivity()
-			}
-			if errors.Is(copyErr, io.EOF) {
-				copyErr = nil
-			}
-			err = copyErr
-			if err == nil && copied == spliceChunk {
-				// A full chunk with more to come.
+			var copied int64
+			copied, err = spliced.next()
+			moved.add(copied)
+			if err == nil {
+				// More may follow.
 				r.noteReturn()
 				continue
+			}
+			if err == io.EOF {
+				err = nil
 			}
 		} else {
 			_, err = io.CopyBuffer(sink, readerOnly{src}, buffer)
@@ -382,20 +392,35 @@ func isTimeout(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout() && !errors.Is(err, syscall.ETIMEDOUT)
 }
 
+// progress is where one direction publishes what it moved: its own total, the
+// activity clock, and the caller's counter if there is one.
+type progress struct {
+	run    *relayRun
+	total  *atomic.Int64
+	report func(n int64)
+}
+
+func (p progress) add(n int64) {
+	if n <= 0 {
+		return
+	}
+	p.total.Add(n)
+	p.run.markActivity()
+	if p.report != nil {
+		p.report(n)
+	}
+}
+
 // countingWriter publishes every write as it happens, which is what lets the
 // buffered path keep the activity clock exact.
 type countingWriter struct {
-	dst     io.Writer
-	counter *atomic.Int64
-	run     *relayRun
+	dst   io.Writer
+	moved progress
 }
 
 func (w countingWriter) Write(p []byte) (int, error) {
 	n, err := w.dst.Write(p)
-	if n > 0 {
-		w.counter.Add(int64(n))
-		w.run.markActivity()
-	}
+	w.moved.add(int64(n))
 	return n, err
 }
 
