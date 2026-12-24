@@ -20,8 +20,8 @@ one only while bytes are moving in that direction, or waiting for a slow reader.
 So a host with 500,000 mostly idle forwarded connections needs a bit over
 1,000,000 descriptors, and up to 3,000,000 if all of them were busy both ways at
 once. After a burst Go keeps spare pipes for a few minutes before it closes
-them. A test (`internal/cli/descriptors_linux_test.go`) counts the idle figures
-in running processes on every change.
+them. A test (`internal/cli/descriptors_linux_test.go`) counts these in
+running processes on every change.
 
 ## File descriptors
 
@@ -53,7 +53,8 @@ and it matters less the longer the network round trip is.
 
 To go higher, raise `fs.nr_open` first (below; the kernel default is 1048576
 and no process limit can exceed it), then `LimitNOFILE` with
-`systemctl edit sluice@<name>`. Outside systemd, raise it for the service user in `/etc/security/limits.d/sluice.conf`:
+`systemctl edit sluice@<name>`. Outside
+systemd, raise it for the service user in `/etc/security/limits.d/sluice.conf`:
 
 ```
 sluice   soft   nofile   1048576
