@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,9 +17,9 @@ import (
 	"github.com/devarashs/sluice/internal/backoff"
 	"github.com/devarashs/sluice/internal/certs"
 	"github.com/devarashs/sluice/internal/config"
+	"github.com/devarashs/sluice/internal/limits"
 	"github.com/devarashs/sluice/internal/logging"
 	"github.com/devarashs/sluice/internal/metrics"
-	"github.com/devarashs/sluice/internal/relay"
 	"github.com/devarashs/sluice/internal/serving"
 )
 
@@ -53,6 +54,11 @@ type ClientConfig struct {
 	InsecureSkipVerify bool `json:"insecureSkipVerify"`
 	// Bindings are the public-to-local mappings this client requests.
 	Bindings []ClientBinding `json:"bindings"`
+	// StreamWindow is how much one tunnelled connection may have in flight
+	// towards this end, and so how much memory it can take here while its
+	// local reader is slow. Default 1MiB, from 256KiB to 64MiB. The two ends
+	// may differ.
+	StreamWindow config.ByteSize `json:"streamWindow"`
 
 	// ReconnectMinBackoff and ReconnectMaxBackoff bound the wait between
 	// reconnect attempts. Defaults 1s and 1m.
@@ -109,6 +115,9 @@ func (c *ClientConfig) Validate() error {
 		}
 		seen[b.PublicAddr] = struct{}{}
 	}
+	if err := validateStreamWindow(&c.StreamWindow); err != nil {
+		return err
+	}
 	if c.ReconnectMinBackoff == 0 {
 		c.ReconnectMinBackoff = config.Duration(DefaultReconnectMinBackoff)
 	}
@@ -142,6 +151,18 @@ type Client struct {
 	backoff     *backoff.Backoff
 	unreachable *logging.Throttle
 
+	// streams caps the tunnelled connections handled at once, over the life of
+	// the client rather than per session.
+	streams *limits.Concurrency
+	atCap   *logging.Throttle
+
+	// relays is the context of every tunnelled connection. It outlives the one
+	// given to Serve, so that connections can finish during the drain, and ends
+	// with cutRelays. handlers counts the goroutines carrying them.
+	relays    context.Context
+	cutRelays context.CancelFunc
+	handlers  sync.WaitGroup
+
 	accepted atomic.Uint64 // streams accepted from the server over the client's life
 	active   atomic.Int64  // tunnelled connections in flight
 }
@@ -153,6 +174,10 @@ func NewClient(cfg *ClientConfig, deps app.Deps) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Limits.PerClient.Enabled() {
+		// Not an error, so that a configuration that loaded before still does.
+		deps.Logger.Warn("limits.perClient has no effect on a reverse client, which does not see user addresses; set it on the reverse server")
+	}
 	c := &Client{
 		cfg:         cfg,
 		deps:        deps,
@@ -161,7 +186,10 @@ func NewClient(cfg *ClientConfig, deps app.Deps) (*Client, error) {
 		localDialer: &net.Dialer{Timeout: cfg.DialTimeout.Duration()},
 		backoff:     backoff.New(cfg.ReconnectMinBackoff.Duration(), cfg.ReconnectMaxBackoff.Duration(), 2),
 		unreachable: logging.NewThrottle(time.Second),
+		streams:     limits.NewConcurrency(cfg.Limits.MaxConnections),
+		atCap:       logging.NewThrottle(time.Second),
 	}
+	c.relays, c.cutRelays = context.WithCancel(context.Background())
 	c.metrics = metrics.NewConnections(deps.Registry, ClientMode, metrics.ConnectionSources{
 		Accepted:       func() uint64 { return c.accepted.Load() },
 		Active:         func() int { return int(c.active.Load()) },
@@ -187,8 +215,14 @@ func clientTLSConfig(cfg *ClientConfig, logger *slog.Logger) (*tls.Config, error
 }
 
 // Serve connects, serves streams, and reconnects with backoff until ctx ends.
+// It then drains: no new connections are taken, and those in flight may finish
+// for the drain timeout.
 func (c *Client) Serve(ctx context.Context) error {
 	c.deps.Logger.Info("reverse client", "server", c.cfg.ServerAddr, "bindings", len(c.cfg.Bindings))
+	defer func() {
+		c.cutRelays()
+		c.handlers.Wait()
+	}()
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -217,6 +251,9 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	}
 	conn := tls.Client(raw, c.tlsConfig)
 	_ = raw.SetDeadline(time.Now().Add(c.cfg.DialTimeout.Duration()))
+	// Until there is a session there is nothing to drain.
+	keep := context.AfterFunc(ctx, func() { raw.Close() })
+	defer keep()
 	if err := conn.HandshakeContext(dialCtx); err != nil {
 		conn.Close()
 		return fmt.Errorf("tls handshake: %w", err)
@@ -241,12 +278,13 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		return errors.New("server bound none of the requested addresses")
 	}
 
-	session, err := yamux.Client(conn, sessionConfig(logWriter{c.deps.Logger}))
+	session, err := newTunnel(conn, sessionConfig(logWriter{c.deps.Logger}, c.cfg.StreamWindow), yamux.Client)
 	if err != nil {
 		conn.Close()
 		return fmt.Errorf("start session: %w", err)
 	}
 	defer session.Close()
+	keep()
 
 	c.deps.Ready.Set(nil)
 	started := time.Now()
@@ -273,31 +311,92 @@ func (c *Client) reportBindings(results []BindResult) int {
 	return bound
 }
 
-// serveStreams accepts streams until the session ends or ctx is cancelled.
-func (c *Client) serveStreams(ctx context.Context, session *yamux.Session) error {
-	go func() {
-		<-ctx.Done()
-		session.Close()
-	}()
-	for {
-		stream, err := session.AcceptStream()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return fmt.Errorf("accept stream: %w", err)
+// serveStreams accepts streams until the session ends, or until ctx does and
+// the connections in flight have drained.
+func (c *Client) serveStreams(ctx context.Context, session *tunnel) error {
+	ended := make(chan error, 1)
+	go func() { ended <- c.acceptStreams(session) }()
+	select {
+	case err := <-ended:
+		if ctx.Err() != nil {
+			return nil
 		}
-		go c.handleStream(ctx, stream)
+		return fmt.Errorf("accept stream: %w", err)
+	case <-ctx.Done():
+		c.drain(session)
+		session.Close()
+		<-ended
+		return nil
+	}
+}
+
+// drain tells the server to send no more connections and waits for those in
+// flight, up to the drain timeout.
+//
+// The server gives up the public addresses as soon as it is told. Users it has
+// accepted but not passed on by then lose their connection.
+func (c *Client) drain(session *tunnel) {
+	timeout := time.NewTimer(c.cfg.Listener.DrainTimeout.Duration())
+	defer timeout.Stop()
+	go session.GoAway() // may have to wait for a stuck connection
+
+	poll := time.NewTicker(20 * time.Millisecond)
+	defer poll.Stop()
+	for flushed := false; ; {
+		if c.streams.Held() > 0 {
+			flushed = false
+		} else if flushed {
+			return
+		} else {
+			// Whatever the server sent before it learned of the shutdown has
+			// arrived once this returns, so look again.
+			session.flush()
+			flushed = true
+			continue
+		}
+		select {
+		case <-poll.C:
+		case <-timeout.C:
+			c.deps.Logger.Warn("drain timeout reached; closing connections still in flight", "active", c.active.Load())
+			c.cutRelays()
+			session.abort()
+			return
+		}
+	}
+}
+
+// acceptStreams hands every stream to a goroutine until the session ends, and
+// returns why it did.
+func (c *Client) acceptStreams(session *tunnel) error {
+	for {
+		stream, err := session.accept()
+		if err != nil {
+			return err
+		}
+		// Refuse rather than wait, which would hold up every other connection
+		// of the session.
+		if !c.streams.TryAcquire() {
+			c.atCap.Log(c.deps.Logger, slog.LevelWarn, "connection refused: at limits.maxConnections", "maxConnections", c.streams.Limit())
+			stream.reset()
+			continue
+		}
+		c.handlers.Add(1)
+		go func() {
+			defer c.handlers.Done()
+			defer c.streams.Release()
+			c.handleStream(c.relays, stream)
+		}()
 	}
 }
 
 // handleStream reads the binding id, dials that binding's local target, and
 // relays. The stream is closed by the relay.
-func (c *Client) handleStream(ctx context.Context, stream *yamux.Stream) {
+func (c *Client) handleStream(ctx context.Context, stream *tunnelStream) {
+	_ = stream.SetReadDeadline(time.Now().Add(c.cfg.DialTimeout.Duration())) // the relay clears it
 	id, err := ReadStreamHeader(stream, len(c.cfg.Bindings))
 	if err != nil {
 		c.deps.Logger.Warn("bad stream header", "error", err)
-		stream.Close()
+		stream.reset()
 		return
 	}
 	target := c.cfg.Bindings[id].TargetAddr
@@ -306,14 +405,14 @@ func (c *Client) handleStream(ctx context.Context, stream *yamux.Stream) {
 	if err != nil {
 		c.metrics.DialFailed()
 		c.unreachable.Log(c.deps.Logger, slog.LevelWarn, "local target unreachable", "target", target, "error", err)
-		stream.Close()
+		stream.reset()
 		return
 	}
 
 	c.accepted.Add(1)
 	c.active.Add(1)
 	defer c.active.Add(-1)
-	result := relay.Pipe(ctx, stream, local, c.cfg.RelayOptions())
+	result := stream.relay(ctx, local, true, c.cfg.RelayOptions())
 	c.metrics.RecordRelay(result)
 }
 

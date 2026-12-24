@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,5 +38,37 @@ func TestExampleConfigsAreValid(t *testing.T) {
 				t.Fatalf("%s failed to validate: %v", c.file, err)
 			}
 		})
+	}
+}
+
+// TestExampleConfigsUseDistinctAdminAddresses keeps the examples usable side
+// by side on one host: an instance that cannot bind its admin address does
+// not start.
+func TestExampleConfigsUseDistinctAdminAddresses(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("..", "..", "examples", "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) < 5 {
+		t.Fatalf("found %d example configs, want one per mode", len(files))
+	}
+	usedBy := make(map[string]string)
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg struct {
+			Admin struct {
+				ListenAddr string `json:"listenAddr"`
+			} `json:"admin"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if other, taken := usedBy[cfg.Admin.ListenAddr]; taken {
+			t.Errorf("%s and %s both use admin address %q", other, file, cfg.Admin.ListenAddr)
+		}
+		usedBy[cfg.Admin.ListenAddr] = file
 	}
 }

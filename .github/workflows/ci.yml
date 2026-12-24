@@ -17,10 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -43,8 +43,36 @@ jobs:
       - name: Tests with race detector
         run: go test -race -count=1 ./...
 
+      - name: Fuzz the parsers briefly
+        run: make fuzz FUZZTIME=15s
+
       - name: Build
         run: go build ./...
 
       - name: Known vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  systemd:
+    name: Systemd unit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Lint the test script
+        run: shellcheck test/systemd/smoke.sh
+
+      - name: Build
+        run: make build
+
+      - name: Start real instances from the unit
+        run: |
+          git fetch --depth=1 origin tag v0.1.0
+          git show "v0.1.0:examples/sluice@.service" > "$RUNNER_TEMP/v0.1.0.service"
+          sudo test/systemd/smoke.sh bin/sluice "$RUNNER_TEMP/v0.1.0.service"

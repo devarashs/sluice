@@ -115,12 +115,15 @@ net.ipv4.tcp_wmem = 4096 65536 16777216
 
 ## sluice's own knobs
 
-- **`limits.maxConnections`** caps concurrency per listener. Set it from the
+- **`limits.maxConnections`** caps concurrency for the whole process: a reverse
+  server applies it over every binding of every client together. Set it from the
   descriptor budget and the memory budget, not higher than the host can hold.
 - **`limits.perClient`** rate-limits new connections per client address (an
-  IPv4 address or an IPv6 /64), with bounded memory, so one source cannot
-  exhaust the cap. Set `connectionsPerSecond` and `burst` to your real client
-  behaviour.
+  IPv4 address or an IPv6 /64), with bounded memory. It slows a source down but
+  does not limit how many connections that source holds: one that keeps its
+  connections open can still fill the cap over time. A reverse server counts a
+  user across all public ports. Set `connectionsPerSecond` and `burst` to your
+  real client behaviour.
 - **`process.memoryLimit`** hands the Go runtime a soft heap ceiling; as the
   heap approaches it the collector works harder rather than letting the kernel
   OOM-kill the process. Pair it with `process.gcPercent` if you want fewer
