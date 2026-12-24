@@ -52,9 +52,10 @@ beside the code it applies to.
   pre-shared token compared in constant time inside the TLS session. yamux for
   multiplexing. The client declares its port bindings in the handshake and the
   server binds them per session, which lets many independent clients share a
-  server. Reconnect uses capped exponential backoff with jitter. Because yamux
-  streams have no half-close, the relay fully closes a tunnelled connection on
-  the first EOF when one end cannot half-close.
+  server. Reconnect uses capped exponential backoff with jitter. A FIN is carried
+  through the tunnel in each direction on its own, so a client that half-closes
+  still gets its reply. v0.1.0 closed the connection on the first EOF, and so
+  half-close needs both ends newer than that.
   - *Revised from the original plan:* the client was to keep a pool of sessions
     so one TCP connection was not the throughput ceiling. Grouping several TLS
     sessions under one client's binding set needs a client identity the
@@ -151,7 +152,7 @@ beside the code it applies to.
       sandbox, and a tuning guide covering descriptors and the kernel settings
       that matter. A test loads and validates every example config so they
       cannot drift from the code.
-- [ ] S15 Tag v0.1.0.
+- [x] S15 Tag v0.1.0.
 
 ## Backlog
 

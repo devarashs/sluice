@@ -20,8 +20,8 @@ one only while bytes are moving in that direction, or waiting for a slow reader.
 So a host with 500,000 mostly idle forwarded connections needs a bit over
 1,000,000 descriptors, and up to 3,000,000 if all of them were busy both ways at
 once. After a burst Go keeps spare pipes for a few minutes before it closes
-them. A test (`internal/cli/descriptors_linux_test.go`) counts the idle figures
-in running processes on every change.
+them. A test (`internal/cli/descriptors_linux_test.go`) counts these in
+running processes on every change.
 
 ## File descriptors
 
@@ -53,7 +53,8 @@ and it matters less the longer the network round trip is.
 
 To go higher, raise `fs.nr_open` first (below; the kernel default is 1048576
 and no process limit can exceed it), then `LimitNOFILE` with
-`systemctl edit sluice@<name>`. Outside systemd, raise it for the service user in `/etc/security/limits.d/sluice.conf`:
+`systemctl edit sluice@<name>`. Outside
+systemd, raise it for the service user in `/etc/security/limits.d/sluice.conf`:
 
 ```
 sluice   soft   nofile   1048576
@@ -115,12 +116,15 @@ net.ipv4.tcp_wmem = 4096 65536 16777216
 
 ## sluice's own knobs
 
-- **`limits.maxConnections`** caps concurrency per listener. Set it from the
+- **`limits.maxConnections`** caps concurrency for the whole process: a reverse
+  server applies it over every binding of every client together. Set it from the
   descriptor budget and the memory budget, not higher than the host can hold.
 - **`limits.perClient`** rate-limits new connections per client address (an
-  IPv4 address or an IPv6 /64), with bounded memory, so one source cannot
-  exhaust the cap. Set `connectionsPerSecond` and `burst` to your real client
-  behaviour.
+  IPv4 address or an IPv6 /64), with bounded memory. It slows a source down but
+  does not limit how many connections that source holds: one that keeps its
+  connections open can still fill the cap over time. A reverse server counts a
+  user across all public ports. Set `connectionsPerSecond` and `burst` to your
+  real client behaviour.
 - **`process.memoryLimit`** hands the Go runtime a soft heap ceiling; as the
   heap approaches it the collector works harder rather than letting the kernel
   OOM-kill the process. Pair it with `process.gcPercent` if you want fewer

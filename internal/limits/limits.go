@@ -17,9 +17,12 @@ import (
 // Config is the `limits` block shared by every mode's configuration file.
 type Config struct {
 	// MaxConnections caps the connections handled at once across all of a
-	// mode's listeners. Zero means no cap, and the open-file limit decides.
+	// mode's listeners: for the reverse server, every binding of every client
+	// together; for the reverse client, every tunnelled connection. Zero means
+	// no cap, and the open-file limit decides.
 	MaxConnections int `json:"maxConnections"`
-	// PerClient rate-limits new connections per client address.
+	// PerClient rate-limits new connections per client address, counted across
+	// all of a mode's listeners.
 	PerClient PerClientConfig `json:"perClient"`
 }
 

@@ -51,7 +51,7 @@ no user-space copy.
 {
   "listenAddr": "0.0.0.0:8080",
   "targetAddr": "10.0.0.5:80",
-  "limits": { "maxConnections": 200000, "perClient": { "connectionsPerSecond": 50 } },
+  "limits": { "maxConnections": 150000, "perClient": { "connectionsPerSecond": 50 } },
   "admin": { "listenAddr": "127.0.0.1:9800" }
 }
 ```
@@ -152,6 +152,55 @@ A user reaching `203.0.113.20:8080` is served by the client's local
 ends. The client reconnects on its own with backoff if the server restarts.
 Many independent clients can share one server, each with its own public ports.
 
+A public address belongs to one client session at a time. A client asking for
+an address that another connected client holds is refused that binding, and a
+wildcard such as `0.0.0.0:8080` counts as every address on its port. When a
+client reconnects after its network dropped, the server checks whether the old
+session still answers and, if it stays silent for five seconds, closes it and
+hands the address over. A client should therefore keep `dialTimeout` above five
+seconds (the default is ten); with less it still recovers, after a few retries.
+
+`limits.maxConnections` on the server is one cap for all user connections, over
+every binding of every client together, and `limits.perClient` counts a user's
+new connections across all public ports. (Up to v0.1.0 each binding had its own
+cap and its own rate, so a value chosen per port may need raising.) At the cap,
+further users wait in the kernel's accept queue. The cap is shared, not divided:
+the users of one busy client can fill it and leave other clients' users waiting,
+so leave headroom, or run separate servers for clients that must not affect each
+other. Both are off unless set, and
+the server warns at startup when there is no cap. On the client,
+`limits.maxConnections` caps the tunnelled connections it handles, closing any
+beyond it; v0.1.0 ignored it. `limits.perClient` has no effect there and logs
+a warning.
+
+`streamWindow` (default `"1MiB"`, from `"256KiB"` to `"64MiB"`), on either end,
+is how much one tunnelled connection may have in flight towards that end. A
+connection's throughput cannot exceed the window divided by the round-trip
+time, and a slow reader can make that end hold up to a full window in memory,
+so budget for `maxConnections` times `streamWindow` in the worst case.
+
+A connection keeps its TCP behaviour through the tunnel: either side can end its
+half and still receive the rest, and a connection that breaks off is reset at
+the other end rather than closed as if it were complete. This needs the server
+and the client both newer than v0.1.0, which closes the whole connection as soon
+as one side is done. The reset follows the failure by one second, so a
+very slow reader can lose the end of a reply that the target had completed before
+it reset.
+
+Two optional server settings bound what the tunnel port spends on peers that
+have not presented the token yet; `maxClients` counts only clients that have.
+
+| Key | Default | What |
+| --- | --- | --- |
+| `maxPendingClients` | `256`, or `maxClients` if larger | connections still authenticating; when reached, the oldest from the busiest address is closed to admit a new one |
+| `tunnelPerClient` | a tenth of `maxClients` per second, at least 10; burst of `maxClients`, or the rate if larger | rate limit on new tunnel connections per client address, with the same fields as `limits.perClient`; always on |
+
+Both go by the source address of the connection. Behind a TCP load balancer or
+proxy every client has the balancer's address, so they all share one allowance
+and a misbehaving peer uses up everyone's. The defaults leave room for
+`maxClients` clients at one address; limit abusive sources at the balancer. The
+same applies to `limits.perClient` when the public ports are balanced.
+
 ## Operating sluice
 
 **Admin endpoints.** Every mode serves, on `admin.listenAddr` (default
@@ -160,7 +209,7 @@ Many independent clients can share one server, each with its own public ports.
 | Path | What |
 | --- | --- |
 | `/healthz` | liveness, always `ok` while the process runs |
-| `/readyz` | readiness; `503` until the mode is accepting, and again while it drains |
+| `/readyz` | readiness; `503` until the mode is accepting, and again from the moment shutdown starts |
 | `/metrics` | Prometheus metrics, all prefixed `sluice_` |
 | `/debug/pprof/` | Go profiles |
 
@@ -169,7 +218,25 @@ the network, and sluice logs a warning when you do.
 
 **Shutdown.** One `SIGINT` or `SIGTERM` starts a graceful drain: the mode stops
 accepting, lets connections in flight finish for `listener.drainTimeout`, then
-closes the rest. A second signal exits at once.
+closes the rest. `/readyz` reports `503` from the start, and the admin endpoints
+answer until the drain is over. A second signal exits at once.
+
+Behind a load balancer, set the top-level `shutdownDelay` (default `"0s"`) a
+little above the time it takes to notice a failing `/readyz`. Sluice then goes
+on accepting for that long before the drain begins, so no new connection is
+refused. Keep the delay, the drain timeout and a few seconds to spare within the
+service manager's stop timeout (`TimeoutStopSec` in systemd).
+
+A reverse client tells its server that it is leaving and finishes the
+connections it has. The server releases the public ports at once, so a
+replacement client can take them while the old one still drains. Users who
+connect at that very moment can be cut off, more than one on a busy port. A
+v0.1.0 server does not release the ports: until the client has drained, it
+accepts every new user only to close the connection.
+
+Start a replacement after the old client has begun to stop, not before. A port
+that is refused because another client holds it is not asked for again until the
+client reconnects.
 
 **Configuration.** Durations are strings with a unit (`"30s"`, `"10m"`); sizes
 are strings with a unit (`"64KiB"`) or a plain byte count. Unknown or misspelled
@@ -183,8 +250,11 @@ which address each mode can report, is in
 [`docs/proxy-protocol.md`](docs/proxy-protocol.md).
 
 **Deployment.** A templated systemd unit is in
-[`examples/sluice@.service`](examples/sluice@.service), and tuning for high
-connection counts — file-descriptor limits and the kernel settings that matter
+[`examples/sluice@.service`](examples/sluice@.service); setting it up, running
+several instances, and moving from the v0.1.0 unit are in
+[`docs/systemd.md`](docs/systemd.md). Under the unit, give `certFile` and
+`keyFile` as plain file names: services cannot write to `/etc/sluice`. Tuning
+for high connection counts — file-descriptor limits and the kernel settings that matter
 — is in [`docs/tuning.md`](docs/tuning.md).
 
 **Capacity.** How many connections a host can hold depends on the host, so

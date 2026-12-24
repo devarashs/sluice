@@ -272,7 +272,7 @@ func (l *Listener) acceptLoop(ctx, handlerCtx context.Context, socket net.Listen
 			}
 			// Out of descriptors or a transient kernel refusal: spinning would
 			// only make it worse, so back off the way net/http does.
-			backoff = nextBackoff(backoff)
+			backoff = NextAcceptBackoff(backoff)
 			l.logger.Warn("accept failed; retrying", "addr", socket.Addr().String(), "error", err, "retryIn", backoff)
 			select {
 			case <-time.After(backoff):
@@ -315,8 +315,10 @@ const (
 	maxAcceptBackoff = time.Second
 )
 
-// nextBackoff doubles the previous delay from the minimum up to the cap.
-func nextBackoff(previous time.Duration) time.Duration {
+// NextAcceptBackoff is how long an accept loop waits after a failed Accept: it
+// doubles the previous delay from the minimum up to the cap. Pass zero after a
+// success.
+func NextAcceptBackoff(previous time.Duration) time.Duration {
 	if previous == 0 {
 		return minAcceptBackoff
 	}

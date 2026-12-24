@@ -1,0 +1,34 @@
+# Scan for known vulnerabilities every week, so a fix published in Go or a
+# dependency is noticed while nobody is pushing. The scan uses the Go toolchain
+# named in go.mod, the same one releases are built with: when it fails, raise
+# the toolchain or the dependency it names and cut a release.
+name: Vulnerabilities
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  # Prove changes to this file before they are merged.
+  pull_request:
+    paths:
+      - .github/workflows/vulnerabilities.yml
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

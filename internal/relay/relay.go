@@ -14,9 +14,9 @@
 // path after every chunk. Because a spliced chunk cannot report progress while
 // a slow peer drains it, the watchdog does not trust the clock when it looks
 // stale: it pokes both copy loops by expiring their read deadlines, which makes
-// them return and publish whatever moved, and only then decides. A direction that is stuck in a write for a whole
-// interval cannot answer the poke, and that is exactly a peer that has
-// stopped draining, so it is judged idle too.
+// them return and publish whatever moved, and only then decides. A direction
+// that is stuck in a write for a whole interval cannot answer the poke, and that
+// is exactly a peer that has stopped draining, so it is judged idle too.
 package relay
 
 import (
@@ -26,6 +26,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -163,9 +164,8 @@ type relayRun struct {
 	closeOnce sync.Once
 
 	// halfClose is true only when both connections can signal EOF on one
-	// direction while keeping the other open. When either cannot — a yamux
-	// stream is the case that matters — half-closing one side would strand the
-	// other half-open, so the first clean EOF closes the whole relay instead.
+	// direction while keeping the other open. When either cannot, half-closing
+	// one side would strand the other half-open, so the first clean EOF closes the whole relay instead.
 	halfClose bool
 
 	// err is the first cause of failure. Written once under errOnce; read
@@ -182,7 +182,8 @@ func newRelayRun(a, b net.Conn, opts Options) *relayRun {
 }
 
 // canHalfClose reports whether c can close its write side alone, leaving its
-// read side open. TCP connections can; yamux streams and net.Pipe cannot.
+// read side open. TCP and TLS connections and tunnel streams can; net.Pipe
+// cannot.
 func canHalfClose(c net.Conn) bool {
 	_, ok := c.(interface{ CloseWrite() error })
 	return ok
@@ -207,15 +208,36 @@ func (r *relayRun) noteReturn() {
 
 func (r *relayRun) fail(err error) {
 	r.errOnce.Do(func() { r.err = err })
-	r.closeBoth()
+	if err == ErrIdle {
+		// Nobody broke anything, and what the kernel still holds for a slow
+		// peer is worth delivering.
+		r.closeBoth()
+		return
+	}
+	r.endBoth(abort)
 }
 
 func (r *relayRun) closeBoth() {
+	r.endBoth(func(c net.Conn) { c.Close() })
+}
+
+func (r *relayRun) endBoth(end func(net.Conn)) {
 	r.closeOnce.Do(func() {
 		r.closed.Store(true)
-		r.a.Close()
-		r.b.Close()
+		end(r.a)
+		end(r.b)
 	})
+}
+
+// abort closes c after a failure. A connection with an Abort method can tell
+// its peer that the transfer broke off, where Close would look like its end.
+// Abort must also end reads and writes in progress, as Close does.
+func abort(c net.Conn) {
+	if aborter, ok := c.(interface{ Abort() }); ok {
+		aborter.Abort()
+		return
+	}
+	c.Close()
 }
 
 // copy moves bytes from src to dst until src reaches EOF or an error occurs,
@@ -362,9 +384,12 @@ func closeWrite(conn net.Conn) {
 	}
 }
 
+// isTimeout reports whether err is an expired deadline, which in a relay means a
+// poke. ETIMEDOUT also calls itself a timeout, but it is the kernel giving up on
+// a peer that no longer answers, and the connection is lost.
 func isTimeout(err error) bool {
 	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+	return errors.As(err, &netErr) && netErr.Timeout() && !errors.Is(err, syscall.ETIMEDOUT)
 }
 
 // progress is where one direction publishes what it moved: its own total, the
