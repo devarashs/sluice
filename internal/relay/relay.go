@@ -15,8 +15,8 @@
 // a slow peer drains it, the watchdog does not trust the clock when it looks
 // stale: it pokes both copy loops by expiring their read deadlines, which makes
 // them return and publish whatever moved, and only then decides. A direction
-// that is stuck in a write for a whole interval cannot answer the poke, and that is exactly a peer that has
-// stopped draining, so it is judged idle too.
+// that is stuck in a write for a whole interval cannot answer the poke, and that
+// is exactly a peer that has stopped draining, so it is judged idle too.
 package relay
 
 import (
